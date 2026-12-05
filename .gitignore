@@ -1,5 +1,5 @@
-/settings.toml
-/.vscode/
+.*
+!/.gitignore
+settings.toml
 /System Volume Information/
 /libArchive/
-**/._*
