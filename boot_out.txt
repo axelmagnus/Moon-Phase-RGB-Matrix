@@ -1,0 +1,2 @@
+Adafruit CircuitPython 10.3.1 on 2026-09-14; Adafruit MatrixPortal S3 with ESP32S3
+Board ID:adafruit_matrixportal_s3

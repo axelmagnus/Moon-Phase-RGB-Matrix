@@ -1,0 +1,5 @@
+/settings.toml
+/.vscode/
+/System Volume Information/
+/libArchive/
+**/._*
