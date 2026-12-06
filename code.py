@@ -125,6 +125,7 @@ MOON_LATITUDE = LOCATION_LATITUDE
 MOON_LONGITUDE = LOCATION_LONGITUDE
 UTC_STANDARD_OFFSET_HOURS = float(os.getenv("UTC_STANDARD_OFFSET_HOURS", "1"))
 utc_offset_hours = UTC_STANDARD_OFFSET_HOURS
+next_full_moon_utc = None
 
 def last_sunday_of_month(year, month):
     month_days = (31, 29 if year % 4 == 0 and
@@ -208,6 +209,15 @@ def sync_local_time():
 # ----------------------------------------------------------------------
 aio_feeds = {}
 io = None
+feed_overlay_dirty = []
+analog_hand_pixels = bytearray(32 * 32)
+rendered_aclock_enabled = False
+cached_days_until_full_moon = 0.0
+last_rendered_clock_time = None
+
+def mark_feed_overlay_dirty(feed_name):
+    if feed_name not in feed_overlay_dirty:
+        feed_overlay_dirty.append(feed_name)
 
 def on_message(client, feed_id, payload):
     """Callback when a feed message arrives."""
@@ -215,16 +225,17 @@ def on_message(client, feed_id, payload):
     # feed_id is like "moonphase.temp", extract the feed name
     if "." in feed_id:
         feed_name = feed_id.rsplit(".", 1)[1]
+        previous_value = aio_feeds.get(feed_name)
         aio_feeds[feed_name] = payload
         print(f"AIO {feed_id}: {payload}")
 
-        if feed_name in AIO_FEEDS:
-            try:
-                render_current_scene()
-            except MemoryError:
-                raise
-            except Exception as e:
-                print(f"Error rendering on feed change: {e}")
+        if feed_name in AIO_FEEDS and previous_value != payload:
+            mark_feed_overlay_dirty(feed_name)
+            if feed_name == "aclock":
+                if payload == "ON":
+                    show_analog_clock()
+                else:
+                    clear_analog_clock()
 
 def connect_mqtt():
     """Connect to Adafruit IO MQTT broker and subscribe to feeds."""
@@ -333,11 +344,56 @@ def fetch_weather():
                 print("Weather response close failed:", e)
         gc.collect()
 
-def days_to_full_moon(sun_longitude, moon_longitude):
-    """Estimate days until the next full moon from the Sun-Moon elongation."""
+def days_to_full_moon(current_time, sun_longitude, moon_longitude):
+    """Return days until the next modeled full moon, cached as a UTC timestamp."""
+    global next_full_moon_utc
+
+    now_utc = int(time.mktime(current_time)) - int(round(utc_offset_hours * 3600))
+    if next_full_moon_utc is None or next_full_moon_utc <= now_utc:
+        elongation = (moon_longitude - sun_longitude) % 360.0
+        degrees_until_full = (180.0 - elongation) % 360.0
+        current_error = elongation - 180.0
+
+        if abs(current_error) < 1e-6:
+            next_full_moon_utc = now_utc
+        else:
+            estimate_seconds = int(round(
+                degrees_until_full * 29.530588853 / 360.0 * 86400.0
+            ))
+            span = 86400
+            for _ in range(3):
+                low_seconds = max(0, estimate_seconds - span)
+                high_seconds = estimate_seconds + span
+                low_error = phase_error_at_utc(now_utc + low_seconds)
+                high_error = phase_error_at_utc(now_utc + high_seconds)
+                if low_error <= 0.0 <= high_error:
+                    break
+                span *= 2
+            else:
+                raise RuntimeError("Could not bracket the next full moon")
+
+            while high_seconds - low_seconds > 30:
+                midpoint_seconds = (low_seconds + high_seconds) // 2
+                if phase_error_at_utc(now_utc + midpoint_seconds) < 0.0:
+                    low_seconds = midpoint_seconds
+                else:
+                    high_seconds = midpoint_seconds
+            next_full_moon_utc = now_utc + (
+                low_seconds + high_seconds
+            ) // 2
+
+    return max(0.0, (next_full_moon_utc - now_utc) / 86400.0)
+
+def phase_error_at_utc(timestamp):
+    """Return signed ecliptic elongation error at a UTC timestamp."""
+    utc_time = time.localtime(int(timestamp))
+    _, _, _, _, _, sun_longitude, moon_longitude = get_moon_geometry(
+        utc_time, utc_offset=0.0
+    )
     elongation = (moon_longitude - sun_longitude) % 360.0
-    degrees_until_full = (180.0 - elongation) % 360.0
-    return round(degrees_until_full * 29.53 / 360.0, 1)
+    error = elongation - 180.0
+    gc.collect()
+    return error
 
 # ----------------------------------------------------------------------
 # Astronomical Moon Calculation
@@ -386,10 +442,12 @@ def ecliptic_to_equatorial(longitude, latitude, distance, obliquity):
         y * math.sin(eps) + z * math.cos(eps),
     )
 
-def get_moon_geometry(t):
+def get_moon_geometry(t, utc_offset=None):
     """Return local illuminated percent and the Sun direction in the display frame."""
     year, month, day = t.tm_year, t.tm_mon, t.tm_mday
-    hour = t.tm_hour + t.tm_min / 60.0 + t.tm_sec / 3600.0 - utc_offset_hours
+    if utc_offset is None:
+        utc_offset = utc_offset_hours
+    hour = t.tm_hour + t.tm_min / 60.0 + t.tm_sec / 3600.0 - utc_offset
 
     if month <= 2:
         year -= 1
@@ -580,6 +638,51 @@ def draw_text(text, start_y, color_index=254):
             transparent=True,
         )
 
+def restore_feed_overlay_row(start_y):
+    for y in range(start_y, start_y + 6):
+        for x in range(4, 28):
+            rx, ry = rotate_coords_ccw(x, y)
+            bitmap[rx, ry] = moon_frame[y * 32 + x]
+
+def render_feed_overlays(days_until_full_moon, feed_names=None, aclock_enabled=False):
+    if feed_names is None or "showall" in feed_names:
+        draw_temp = True
+        draw_fullmoon = True
+        draw_sun = True
+    else:
+        draw_temp = "temp" in feed_names
+        draw_fullmoon = "fullmoon" in feed_names
+        draw_sun = "sun" in feed_names
+
+    if draw_temp:
+        restore_feed_overlay_row(1)
+    if draw_fullmoon:
+        restore_feed_overlay_row(8)
+    if draw_sun:
+        restore_feed_overlay_row(15)
+        restore_feed_overlay_row(22)
+
+    if aclock_enabled:
+        return
+
+    if draw_temp and feature_enabled("temp") and current_weather["temp"] is not None:
+        draw_text(
+            f"{int(round(current_weather['temp']))}",
+            1,
+            color_index=HOUR_HAND_CORE,
+        )
+
+    if draw_fullmoon and feature_enabled("fullmoon"):
+        draw_text(f"{days_until_full_moon:.2f}", 8)
+
+    if draw_sun and feature_enabled("sun"):
+        sunrise = format_weather_time(current_weather["sunrise"])
+        sunset = format_weather_time(current_weather["sunset"])
+        if sunrise is not None:
+            draw_text(sunrise, 15, color_index=255)
+        if sunset is not None:
+            draw_text(sunset, 22, color_index=255)
+
 def format_weather_time(value):
     if value is None:
         return None
@@ -589,6 +692,14 @@ def format_weather_time(value):
         return None
     formatted = value[:5]
     return formatted[1:] if formatted[0] == "0" else formatted
+
+def is_digital_clock_pixel(x, y):
+    source_x = 31 - y
+    source_y = x
+    return (
+        (source_x < 4 or source_x >= 28) and
+        (source_y < 6 or source_y >= 26)
+    )
 
 def draw_aa_clock_hand(
     start_x,
@@ -643,7 +754,10 @@ def draw_aa_clock_hand(
                     shade = max(1, min(shade_max - shade_min + 1, shade))
                     color_index = shade_min + shade - 1
                 rx, ry = rotate_coords_ccw(x, y)
+                if is_digital_clock_pixel(rx, ry):
+                    continue
                 bitmap[rx, ry] = color_index
+                analog_hand_pixels[rx * 32 + ry] = 1
 
 def draw_analog_clock(t):
     center_x, center_y = 16, 16
@@ -672,7 +786,40 @@ def draw_analog_clock(t):
         HOUR_HAND_CORE,
     )
 
-def render_scene(lx, ly, lz, t, sun_longitude, moon_longitude):
+def clear_analog_clock():
+    global rendered_aclock_enabled
+    if not rendered_aclock_enabled:
+        return
+
+    for rx in range(32):
+        for ry in range(32):
+            pixel_index = rx * 32 + ry
+            if analog_hand_pixels[pixel_index]:
+                source_x = 31 - ry
+                source_y = rx
+                if not is_digital_clock_pixel(rx, ry):
+                    bitmap[rx, ry] = moon_frame[source_y * 32 + source_x]
+                analog_hand_pixels[pixel_index] = 0
+
+    rendered_aclock_enabled = False
+    render_feed_overlays(
+        cached_days_until_full_moon,
+        aclock_enabled=False,
+    )
+
+def show_analog_clock():
+    global rendered_aclock_enabled
+    if rendered_aclock_enabled or last_rendered_clock_time is None:
+        return
+
+    render_feed_overlays(
+        cached_days_until_full_moon,
+        aclock_enabled=True,
+    )
+    draw_analog_clock(last_rendered_clock_time)
+    rendered_aclock_enabled = True
+
+def render_scene(lx, ly, lz, t, days_until_full_moon):
     if lz < 0:
         horizontal_length = math.sqrt(lx * lx + ly * ly)
         elongation = math.acos(max(-1.0, min(1.0, -lz)))
@@ -722,7 +869,14 @@ def render_scene(lx, ly, lz, t, sun_longitude, moon_longitude):
             if bitmap[rx, ry] != color:
                 bitmap[rx, ry] = color
 
-    if aio_feeds.get("aclock") == "ON":
+    aclock_enabled = aio_feeds.get("aclock") == "ON"
+    for i in range(len(analog_hand_pixels)):
+        analog_hand_pixels[i] = 0
+    render_feed_overlays(
+        days_until_full_moon,
+        aclock_enabled=aclock_enabled,
+    )
+    if aclock_enabled:
         draw_analog_clock(t)
 
     # Keep the digital clock visible in both analog and digital modes.
@@ -733,38 +887,13 @@ def render_scene(lx, ly, lz, t, sun_longitude, moon_longitude):
     draw_digit(mm_str[0], 0, 26, color_index=HOUR_HAND_CORE)
     draw_digit(mm_str[1], 28, 26, color_index=HOUR_HAND_CORE)
 
-    if aio_feeds.get("aclock") != "ON":
-        if feature_enabled("temp") and current_weather["temp"] is not None:
-            draw_text(f"{int(round(current_weather['temp']))}",1,color_index=HOUR_HAND_CORE)
-
-        if feature_enabled("fullmoon"):
-            days = days_to_full_moon(sun_longitude, moon_longitude)
-            draw_text(f"{days:.2f}", 8)
-
-        if feature_enabled("sun"):
-            sunrise = format_weather_time(current_weather["sunrise"])
-            sunset = format_weather_time(current_weather["sunset"])
-            if sunrise is not None:
-                draw_text(sunrise, 15, color_index=255)
-            if sunset is not None:
-                draw_text(sunset, 22, color_index=255)
-
-def render_current_scene():
-    current_time = time.struct_time(rtc.RTC().datetime)
-    if TEST_DAYS_OFFSET != 0:
-        timestamp = time.mktime(current_time)
-        timestamp += TEST_DAYS_OFFSET * 86400
-        current_time = time.localtime(timestamp)
-
-    _, lx, ly, lz, _, sun_longitude, moon_longitude = get_moon_geometry(current_time)
-    render_scene(lx, ly, lz, current_time, sun_longitude, moon_longitude)
-
 # Main Loop
 # TEST_DAYS_OFFSET: Set to 14 to test full moon (or any number of days to test different phases)
 TEST_DAYS_OFFSET = 0
 
 def run_main():
-    global io
+    global io, rendered_aclock_enabled, cached_days_until_full_moon
+    global last_rendered_clock_time
 
     print("Initializing System...")
     sync_local_time()
@@ -787,21 +916,12 @@ def run_main():
                 break
         time.sleep(0.1)
 
-    # Render scene with initial feed states
-    try:
-        render_current_scene()
-    except MemoryError:
-        raise
-    except Exception as e:
-        print(f"Error rendering initial scene: {e}")
-
     last_sync = time.monotonic()
     sync_interval = 3600
     last_weather_fetch = time.monotonic()
     weather_fetch_interval = 1800  # Fetch weather every 30 minutes
     last_reported_illumination = None
     last_rendered_minute = None
-
     while True:
         now = time.monotonic()
         if now - last_sync > sync_interval:
@@ -809,7 +929,9 @@ def run_main():
                 last_sync = now
 
         if now - last_weather_fetch > weather_fetch_interval:
-            fetch_weather()
+            if fetch_weather():
+                mark_feed_overlay_dirty("temp")
+                mark_feed_overlay_dirty("sun")
             last_weather_fetch = now
 
         # Keep MQTT connection alive and process incoming messages
@@ -852,8 +974,29 @@ def run_main():
                 )
                 last_reported_illumination = illumination_percent
 
-            render_scene(lx, ly, lz, current_time, sun_lon, moon_lon)
+            cached_days_until_full_moon = days_to_full_moon(
+                current_time, sun_lon, moon_lon
+            )
+            render_scene(
+                lx,
+                ly,
+                lz,
+                current_time,
+                cached_days_until_full_moon,
+            )
+            rendered_aclock_enabled = aio_feeds.get("aclock") == "ON"
+            last_rendered_clock_time = current_time
             last_rendered_minute = minute_key
+            feed_overlay_dirty.clear()
+        elif feed_overlay_dirty:
+            requested_aclock_enabled = aio_feeds.get("aclock") == "ON"
+            if requested_aclock_enabled == rendered_aclock_enabled:
+                if not rendered_aclock_enabled:
+                    render_feed_overlays(
+                        cached_days_until_full_moon,
+                        feed_overlay_dirty,
+                    )
+                feed_overlay_dirty.clear()
 
 while True:
     try:
