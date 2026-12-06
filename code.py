@@ -1,19 +1,41 @@
 import os
 import time
 import math
+import gc
+import sys
+import microcontroller
 import wifi
 import socketpool
 import ssl
 import adafruit_requests
+import adafruit_ntp
 import rtc
 import displayio
 from adafruit_matrixportal.matrix import Matrix
+from adafruit_io.adafruit_io import IO_MQTT
+from adafruit_minimqtt.adafruit_minimqtt import MQTT, MMQTTException
 
-# ----------------------------------------------------------------------
+# Adafruit IO Configuration
+AIO_USERNAME = os.getenv("AIO_USERNAME")
+AIO_KEY = os.getenv("AIO_KEY")
+AIO_GROUP = "moonphase"
+AIO_FEEDS = ["temp", "fullmoon", "aclock", "sun", "showall"]
+
+# Location Configuration
+LOCATION_LATITUDE = float(os.getenv("LOCATION_LATITUDE", "55.60"))
+LOCATION_LONGITUDE = float(os.getenv("LOCATION_LONGITUDE", "13.00"))
+LOCATION_NAME = os.getenv("LOCATION_NAME", "Malmö, Sweden")
+
 # Display & Brightness Setup
-# ----------------------------------------------------------------------
-MAX_BRIGHTNESS = 1
+MAX_BRIGHTNESS = 1 
 GAMMA = 2.2
+MOON_MAX_INTENSITY = 221
+MINUTE_HAND_SHADE_MIN = 222
+MINUTE_HAND_SHADE_MAX = 236
+MINUTE_HAND_CORE = 237
+HOUR_HAND_SHADE_MIN = 238
+HOUR_HAND_SHADE_MAX = 252
+HOUR_HAND_CORE = 253
 
 # ----------------------------------------------------------------------
 # 4x6 Pixel Font Definition
@@ -22,13 +44,16 @@ FONT_4x6 = {
     '0': [[0,1,1,0],[1,0,0,1],[1,0,0,1],[1,0,0,1],[1,0,0,1],[0,1,1,0]],
     '1': [[0,0,1,0],[0,1,1,0],[0,0,1,0],[0,0,1,0],[0,0,1,0],[0,1,1,1]],
     '2': [[0,1,1,0],[1,0,0,1],[0,0,0,1],[0,1,1,0],[1,0,0,0],[1,1,1,1]],
-    '3': [[0,1,1,0],[1,0,0,1],[0,0,1,1],[0,0,0,1],[1,0,0,1],[0,1,1,0]],
+    '3': [[0,1,1,0],[1,0,0,1],[0,0,1,0],[0,0,0,1],[1,0,0,1],[0,1,1,0]],
     '4': [[1,0,0,1],[1,0,0,1],[1,1,1,1],[0,0,0,1],[0,0,0,1],[0,0,0,1]],
     '5': [[1,1,1,1],[1,0,0,0],[1,1,1,0],[0,0,0,1],[1,0,0,1],[0,1,1,0]],
     '6': [[0,1,1,0],[1,0,0,0],[1,1,1,0],[1,0,0,1],[1,0,0,1],[0,1,1,0]],
     '7': [[1,1,1,1],[0,0,0,1],[0,0,1,0],[0,1,0,0],[0,1,0,0],[0,1,0,0]],
     '8': [[0,1,1,0],[1,0,0,1],[0,1,1,0],[1,0,0,1],[1,0,0,1],[0,1,1,0]],
     '9': [[0,1,1,0],[1,0,0,1],[1,0,0,1],[0,1,1,1],[0,0,0,1],[0,1,1,0]],
+    '-': [[0,0,0,0],[0,0,0,0],[0,1,1,0],[0,0,0,0],[0,0,0,0],[0,0,0,0]],
+    '.': [[0,0,0,0],[0,0,0,0],[0,0,0,0],[0,0,0,0],[0,0,0,0],[0,1,0,0]],
+    ':': [[0,0,0,0],[0,1,0,0],[0,0,0,0],[0,0,0,0],[0,1,0,0],[0,0,0,0]],
 }
 
 # ----------------------------------------------------------------------
@@ -44,11 +69,11 @@ moon_frame = bytearray(32 * 32)
 palette = displayio.Palette(256)
 
 # Index 0: Deep Space Background
-palette[0] = 0x000000
+palette[0] = 0x000000  
 
-# Indices 1..253: Warm Gamma-Corrected Moon Light (Prevents green edge fringe)
-for i in range(1, 254):
-    norm = i / 253.0
+# Indices 1..221: Warm Gamma-Corrected Moon Light
+for i in range(1, MOON_MAX_INTENSITY + 1):
+    norm = i / float(MOON_MAX_INTENSITY)
     gamma_val = math.pow(norm, GAMMA)
 
     r = int(gamma_val * 255 * MAX_BRIGHTNESS)
@@ -62,11 +87,31 @@ for i in range(1, 254):
 
     palette[i] = (r << 16) | (g << 8) | b
 
-# Index 255: Crisp Warm White for Time Digits
-r_dig = int(255 * MAX_BRIGHTNESS)
-g_dig = int(240 * MAX_BRIGHTNESS)
-b_dig = int(220 * MAX_BRIGHTNESS)
-palette[255] = (r_dig << 16) | (g_dig << 8) | b_dig
+# Indices 222..237: Red minute hand and antialiased edge shades
+for i in range(MINUTE_HAND_SHADE_MIN, MINUTE_HAND_SHADE_MAX + 1):
+    norm = (i - MINUTE_HAND_SHADE_MIN + 1) / float(
+        MINUTE_HAND_SHADE_MAX - MINUTE_HAND_SHADE_MIN + 1
+    )
+    gamma_val = math.pow(norm, GAMMA)
+    red = max(2, int(gamma_val * 255 * MAX_BRIGHTNESS))
+    palette[i] = red << 16
+palette[MINUTE_HAND_CORE] = 0xFF0000
+
+# Indices 238..253: Cyan hour hand and antialiased edge shades
+for i in range(HOUR_HAND_SHADE_MIN, HOUR_HAND_SHADE_MAX + 1):
+    norm = (i - HOUR_HAND_SHADE_MIN + 1) / float(
+        HOUR_HAND_SHADE_MAX - HOUR_HAND_SHADE_MIN + 1
+    )
+    gamma_val = math.pow(norm, GAMMA)
+    cyan = max(2, int(gamma_val * 255 * MAX_BRIGHTNESS))
+    palette[i] = (cyan << 8) | cyan
+palette[HOUR_HAND_CORE] = 0x00FFFF
+
+# Index 255: Dark green sunrise and sunset text
+palette[255] = 0x006400
+
+# Index 254: Bright Red for display data
+palette[254] = 0xFF0000
 
 group = displayio.Group()
 tile_grid = displayio.TileGrid(bitmap, pixel_shader=palette)
@@ -76,10 +121,42 @@ display.root_group = group
 # ----------------------------------------------------------------------
 # Time Synchronization (DST Auto-Managed)
 # ----------------------------------------------------------------------
-MOON_LATITUDE = 55.60
-MOON_LONGITUDE = 13.00
+MOON_LATITUDE = LOCATION_LATITUDE
+MOON_LONGITUDE = LOCATION_LONGITUDE
 UTC_STANDARD_OFFSET_HOURS = float(os.getenv("UTC_STANDARD_OFFSET_HOURS", "1"))
 utc_offset_hours = UTC_STANDARD_OFFSET_HOURS
+
+def last_sunday_of_month(year, month):
+    month_days = (31, 29 if year % 4 == 0 and
+                  (year % 100 != 0 or year % 400 == 0) else 28,
+                  31, 30, 31, 30, 31, 31, 30, 31, 30, 31)
+    last_day = month_days[month - 1]
+    weekday = time.localtime(time.mktime(
+        (year, month, last_day, 12, 0, 0, 0, 0, -1)
+    )).tm_wday
+    return last_day - ((weekday + 1) % 7)
+
+def european_dst_active(standard_time, timezone):
+    if not timezone.startswith("Europe/"):
+        return False
+
+    march_sunday = last_sunday_of_month(standard_time.tm_year, 3)
+    october_sunday = last_sunday_of_month(standard_time.tm_year, 10)
+    after_dst_start = (
+        standard_time.tm_mon > 3 or
+        (standard_time.tm_mon == 3 and (
+            standard_time.tm_mday > march_sunday or
+            (standard_time.tm_mday == march_sunday and standard_time.tm_hour >= 2)
+        ))
+    )
+    before_dst_end = (
+        standard_time.tm_mon < 10 or
+        (standard_time.tm_mon == 10 and (
+            standard_time.tm_mday < october_sunday or
+            (standard_time.tm_mday == october_sunday and standard_time.tm_hour < 2)
+        ))
+    )
+    return after_dst_start and before_dst_end
 
 def sync_local_time():
     global utc_offset_hours
@@ -98,50 +175,169 @@ def sync_local_time():
             wifi.radio.connect(ssid, password)
             print("WiFi Connected! IP:", wifi.radio.ipv4_address)
 
+        gc.collect()
         pool = socketpool.SocketPool(wifi.radio)
-        ssl_ctx = ssl.create_default_context()
-        requests = adafruit_requests.Session(pool, ssl_ctx)
-
-        try:
-            url = f"https://timeapi.io/api/time/current/zone?timeZone={tz}"
-            res = requests.get(url, timeout=5)
-            data = res.json()
-            res.close()
-
-            y, m, d = data["year"], data["month"], data["day"]
-            hh, mm, ss = data["hour"], data["minute"], data["seconds"]
-            utc_offset_hours = UTC_STANDARD_OFFSET_HOURS + (1 if data["dstActive"] else 0)
-            rtc.RTC().datetime = time.struct_time((y, m, d, hh, mm, ss, 0, -1, -1))
-            print(
-                f"Time Synced (TimeAPI): {hh:02d}:{mm:02d}:{ss:02d} "
-                f"(UTC offset {utc_offset_hours:+.1f}h)"
-            )
-            return True
-        except Exception as e1:
-            print("TimeAPI failed, trying WorldTimeAPI...", e1)
-
-        url = f"http://worldtimeapi.org/api/timezone/{tz}"
-        res = requests.get(url, timeout=5)
-        data = res.json()
-        res.close()
-
-        dt_str = data["datetime"]
-        date_part, time_part = dt_str.split("T")
-        y, m, d = map(int, date_part.split("-"))
-        time_clean = time_part.split(".")[0].split("+")[0].split("-")[0]
-        hh, mm, ss = map(int, time_clean.split(":"))
-
-        utc_offset_hours = (data["raw_offset"] + data["dst_offset"]) / 3600
-        rtc.RTC().datetime = time.struct_time((y, m, d, hh, mm, ss, 0, -1, -1))
+        ntp = adafruit_ntp.NTP(pool, tz_offset=UTC_STANDARD_OFFSET_HOURS)
+        standard_time = ntp.datetime
+        dst_active = european_dst_active(standard_time, tz)
+        utc_offset_hours = UTC_STANDARD_OFFSET_HOURS + (1 if dst_active else 0)
+        local_timestamp = time.mktime(standard_time) + (
+            3600 if dst_active else 0
+        )
+        local_time = time.localtime(local_timestamp)
+        rtc.RTC().datetime = local_time
         print(
-            f"Time Synced (WorldTimeAPI): {hh:02d}:{mm:02d}:{ss:02d} "
+            f"Time Synced (NTP): {local_time.tm_hour:02d}:"
+            f"{local_time.tm_min:02d}:{local_time.tm_sec:02d} "
             f"(UTC offset {utc_offset_hours:+.1f}h)"
         )
         return True
 
+    except MemoryError:
+        raise
     except Exception as e:
-        print("Network Time Sync Failed:", e)
+        gc.collect()
+        print(
+            "Network Time Sync Failed:", e,
+            "| free heap:", gc.mem_free(), "bytes"
+        )
         return False
+
+# ----------------------------------------------------------------------
+# Adafruit IO MQTT Setup
+# ----------------------------------------------------------------------
+aio_feeds = {}
+io = None
+
+def on_message(client, feed_id, payload):
+    """Callback when a feed message arrives."""
+    global aio_feeds
+    # feed_id is like "moonphase.temp", extract the feed name
+    if "." in feed_id:
+        feed_name = feed_id.rsplit(".", 1)[1]
+        aio_feeds[feed_name] = payload
+        print(f"AIO {feed_id}: {payload}")
+
+        if feed_name in AIO_FEEDS:
+            try:
+                render_current_scene()
+            except MemoryError:
+                raise
+            except Exception as e:
+                print(f"Error rendering on feed change: {e}")
+
+def connect_mqtt():
+    """Connect to Adafruit IO MQTT broker and subscribe to feeds."""
+    global io
+
+    if not AIO_USERNAME or not AIO_KEY:
+        print("Adafruit IO credentials missing!")
+        return False
+
+    try:
+        gc.collect()
+        if not wifi.radio.connected:
+            print("WiFi not connected, cannot connect to MQTT")
+            return False
+
+        pool = socketpool.SocketPool(wifi.radio)
+        # Create raw MQTT client
+        mqtt_client = MQTT(
+            broker="io.adafruit.com",
+            port=1883,
+            username=AIO_USERNAME,
+            password=AIO_KEY,
+            socket_pool=pool,
+        )
+
+        # Wrap with IO_MQTT for Adafruit IO convenience methods
+        io = IO_MQTT(mqtt_client)
+        io.on_message = on_message
+        io.connect()
+
+        print("Connected to Adafruit IO MQTT")
+
+        # Subscribe to all feeds
+        for feed_name in AIO_FEEDS:
+            feed_id = f"{AIO_GROUP}.{feed_name}"
+            io.subscribe(feed_id)
+            mqtt_client.publish(
+                f"{AIO_USERNAME}/f/{feed_id}/get",
+                "",
+            )
+            print(f"Subscribed to {feed_id}")
+
+        return True
+
+    except MemoryError:
+        raise
+    except Exception as e:
+        gc.collect()
+        print("MQTT connection failed:", e, "| free heap:", gc.mem_free(), "bytes")
+        io = None
+        return False
+
+# ----------------------------------------------------------------------
+# Adafruit IO Feed Reading (deprecated, kept for fallback)
+# ----------------------------------------------------------------------
+def read_aio_feeds():
+    """Deprecated: Use MQTT for real-time feed updates instead."""
+    pass
+
+# ----------------------------------------------------------------------
+# Weather & Astronomy Data Fetching
+# ----------------------------------------------------------------------
+current_weather = {
+    "temp": None,
+    "sunrise": None,
+    "sunset": None,
+}
+
+def fetch_weather():
+    """Fetch current weather and sunrise/sunset from Open-Meteo API."""
+    global current_weather
+    response = None
+    try:
+        if not wifi.radio.connected:
+            print("WiFi not connected, skipping weather fetch")
+            return False
+
+        gc.collect()
+        pool = socketpool.SocketPool(wifi.radio)
+        ssl_ctx = ssl.create_default_context()
+        requests = adafruit_requests.Session(pool, ssl_ctx)
+
+        # Open-Meteo API (free, no key required)
+        url = f"https://api.open-meteo.com/v1/forecast?latitude={LOCATION_LATITUDE}&longitude={LOCATION_LONGITUDE}&current=temperature_2m&daily=sunrise,sunset&timezone=auto&forecast_days=1"
+        response = requests.get(url, timeout=5)
+        data = response.json()
+
+        current_weather["temp"] = data["current"]["temperature_2m"]
+        current_weather["sunrise"] = data["daily"]["sunrise"][0]
+        current_weather["sunset"] = data["daily"]["sunset"][0]
+
+        print(f"Weather: {current_weather['temp']}°C")
+        return True
+
+    except MemoryError:
+        raise
+    except Exception as e:
+        gc.collect()
+        print("Weather fetch failed:", e, "| free heap:", gc.mem_free(), "bytes")
+        return False
+    finally:
+        if response is not None:
+            try:
+                response.close()
+            except OSError as e:
+                print("Weather response close failed:", e)
+        gc.collect()
+
+def days_to_full_moon(sun_longitude, moon_longitude):
+    """Estimate days until the next full moon from the Sun-Moon elongation."""
+    elongation = (moon_longitude - sun_longitude) % 360.0
+    degrees_until_full = (180.0 - elongation) % 360.0
+    return round(degrees_until_full * 29.53 / 360.0, 1)
 
 # ----------------------------------------------------------------------
 # Astronomical Moon Calculation
@@ -355,22 +551,128 @@ def rotate_coords_ccw(x, y, size=32):
     """Rotate coordinates 90° counter-clockwise."""
     return y, (size - 1) - x
 
-def draw_digit(char, start_x, start_y, color_index=255):
+def draw_digit(char, start_x, start_y, color_index=254, transparent=False):
     if char not in FONT_4x6:
         return
     grid = FONT_4x6[char]
     for row in range(6):
         for col in range(4):
-            if grid[row][col] == 1:
+            if grid[row][col] == 1 or not transparent:
                 rx, ry = rotate_coords_ccw(start_x + col, start_y + row)
-                bitmap[rx, ry] = color_index
-            else:
-                rx, ry = rotate_coords_ccw(start_x + col, start_y + row)
-                bitmap[rx, ry] = 0
+                if grid[row][col] == 1:
+                    bitmap[rx, ry] = color_index
+                else:
+                    bitmap[rx, ry] = 0
 
 CRESCENT_WIDTH_SCALE = 1.16
 
-def render_scene(lx, ly, lz, t):
+def feature_enabled(feed_name):
+    return aio_feeds.get(feed_name) == "ON" or aio_feeds.get("showall") == "ON"
+
+def draw_text(text, start_y, color_index=254):
+    start_x = (33 - len(text) * 5) // 2
+    for i, char in enumerate(text):
+        draw_digit(
+            char,
+            start_x + i * 5,
+            start_y,
+            color_index=color_index,
+            transparent=True,
+        )
+
+def format_weather_time(value):
+    if value is None:
+        return None
+    if "T" in value:
+        value = value.split("T", 1)[1]
+    if len(value) < 5 or value[2] != ":":
+        return None
+    formatted = value[:5]
+    return formatted[1:] if formatted[0] == "0" else formatted
+
+def draw_aa_clock_hand(
+    start_x,
+    start_y,
+    end_x,
+    end_y,
+    shade_min,
+    shade_max,
+    core_color,
+    width=1.25,
+):
+    dx = end_x - start_x
+    dy = end_y - start_y
+    length_squared = dx * dx + dy * dy
+    radius = width / 2.0
+    radius_squared = radius * radius
+    sample_offsets = (0.125, 0.375, 0.625, 0.875)
+    sample_count = len(sample_offsets) * len(sample_offsets)
+
+    min_x = max(0, int(math.floor(min(start_x, end_x) - radius - 1)))
+    max_x = min(31, int(math.ceil(max(start_x, end_x) + radius + 1)))
+    min_y = max(0, int(math.floor(min(start_y, end_y) - radius - 1)))
+    max_y = min(31, int(math.ceil(max(start_y, end_y) + radius + 1)))
+
+    for y in range(min_y, max_y + 1):
+        for x in range(min_x, max_x + 1):
+            covered_samples = 0
+            for sample_y in sample_offsets:
+                py = y + sample_y
+                for sample_x in sample_offsets:
+                    px = x + sample_x
+                    projection = (
+                        (px - start_x) * dx + (py - start_y) * dy
+                    ) / length_squared
+                    projection = max(0.0, min(1.0, projection))
+                    nearest_x = start_x + projection * dx
+                    nearest_y = start_y + projection * dy
+                    distance_x = px - nearest_x
+                    distance_y = py - nearest_y
+                    if distance_x * distance_x + distance_y * distance_y <= radius_squared:
+                        covered_samples += 1
+
+            if covered_samples:
+                if covered_samples == sample_count:
+                    color_index = core_color
+                else:
+                    coverage = covered_samples / float(sample_count)
+                    shade = int(round(
+                        (shade_max - shade_min + 1) *
+                        math.pow(coverage, 1.0 / GAMMA)
+                    ))
+                    shade = max(1, min(shade_max - shade_min + 1, shade))
+                    color_index = shade_min + shade - 1
+                rx, ry = rotate_coords_ccw(x, y)
+                bitmap[rx, ry] = color_index
+
+def draw_analog_clock(t):
+    center_x, center_y = 16, 16
+    minute_angle = 2.0 * math.pi * t.tm_min / 60.0 - math.pi / 2.0
+    hour_angle = (
+        2.0 * math.pi * ((t.tm_hour % 12) + t.tm_min / 60.0) / 12.0
+        - math.pi / 2.0
+    )
+
+    draw_aa_clock_hand(
+        center_x,
+        center_y,
+        center_x + 13.0 * math.cos(minute_angle),
+        center_y + 13.0 * math.sin(minute_angle),
+        MINUTE_HAND_SHADE_MIN,
+        MINUTE_HAND_SHADE_MAX,
+        MINUTE_HAND_CORE,
+    )
+    draw_aa_clock_hand(
+        center_x,
+        center_y,
+        center_x + 8.5 * math.cos(hour_angle),
+        center_y + 8.5 * math.sin(hour_angle),
+        HOUR_HAND_SHADE_MIN,
+        HOUR_HAND_SHADE_MAX,
+        HOUR_HAND_CORE,
+    )
+
+def render_scene(lx, ly, lz, t, sun_longitude, moon_longitude):
     if lz < 0:
         horizontal_length = math.sqrt(lx * lx + ly * ly)
         elongation = math.acos(max(-1.0, min(1.0, -lz)))
@@ -381,9 +683,9 @@ def render_scene(lx, ly, lz, t):
             ly *= scale
         lz = -math.cos(visual_elongation)
 
-    radius = 15.3
+    radius = 15.8
     radius_squared = radius * radius
-    cx, cy = 15.5, 15.5
+    cx, cy = 16, 16
     sample_offsets = (0.125, 0.375, 0.625, 0.875)
     sample_count = len(sample_offsets) * len(sample_offsets)
 
@@ -403,7 +705,13 @@ def render_scene(lx, ly, lz, t):
                             lit_samples += 1
 
             if lit_samples:
-                moon_frame[y * 32 + x] = max(1, min(253, lit_samples * 253 // sample_count))
+                moon_frame[y * 32 + x] = max(
+                    1,
+                    min(
+                        MOON_MAX_INTENSITY,
+                        lit_samples * MOON_MAX_INTENSITY // sample_count,
+                    ),
+                )
             else:
                 moon_frame[y * 32 + x] = 0
 
@@ -414,61 +722,146 @@ def render_scene(lx, ly, lz, t):
             if bitmap[rx, ry] != color:
                 bitmap[rx, ry] = color
 
-    # 2. Time Display: Hours on Top Row, Minutes on Bottom Row
+    if aio_feeds.get("aclock") == "ON":
+        draw_analog_clock(t)
+
+    # Keep the digital clock visible in both analog and digital modes.
     hh_str = f"{t.tm_hour:02d}"
     mm_str = f"{t.tm_min:02d}"
+    draw_digit(hh_str[0], 0, 0, color_index=HOUR_HAND_CORE)
+    draw_digit(hh_str[1], 28, 0, color_index=HOUR_HAND_CORE)
+    draw_digit(mm_str[0], 0, 26, color_index=HOUR_HAND_CORE)
+    draw_digit(mm_str[1], 28, 26, color_index=HOUR_HAND_CORE)
 
-    draw_digit(hh_str[0], 0, 0)     # Top-Left: Hour Tens
-    draw_digit(hh_str[1], 28, 0)    # Top-Right: Hour Units
-    draw_digit(mm_str[0], 0, 26)    # Bottom-Left: Minute Tens
-    draw_digit(mm_str[1], 28, 26)   # Bottom-Right: Minute Units
+    if aio_feeds.get("aclock") != "ON":
+        if feature_enabled("temp") and current_weather["temp"] is not None:
+            draw_text(f"{int(round(current_weather['temp']))}",1,color_index=HOUR_HAND_CORE)
+
+        if feature_enabled("fullmoon"):
+            days = days_to_full_moon(sun_longitude, moon_longitude)
+            draw_text(f"{days:.2f}", 8)
+
+        if feature_enabled("sun"):
+            sunrise = format_weather_time(current_weather["sunrise"])
+            sunset = format_weather_time(current_weather["sunset"])
+            if sunrise is not None:
+                draw_text(sunrise, 15, color_index=255)
+            if sunset is not None:
+                draw_text(sunset, 22, color_index=255)
+
+def render_current_scene():
+    current_time = time.struct_time(rtc.RTC().datetime)
+    if TEST_DAYS_OFFSET != 0:
+        timestamp = time.mktime(current_time)
+        timestamp += TEST_DAYS_OFFSET * 86400
+        current_time = time.localtime(timestamp)
+
+    _, lx, ly, lz, _, sun_longitude, moon_longitude = get_moon_geometry(current_time)
+    render_scene(lx, ly, lz, current_time, sun_longitude, moon_longitude)
 
 # Main Loop
 # TEST_DAYS_OFFSET: Set to 14 to test full moon (or any number of days to test different phases)
 TEST_DAYS_OFFSET = 0
 
-print("Initializing System...")
-sync_local_time()
+def run_main():
+    global io
 
-last_sync = time.monotonic()
-sync_interval = 3600
-last_reported_illumination = None
-last_rendered_minute = None
+    print("Initializing System...")
+    sync_local_time()
+    print("Connecting to Adafruit IO MQTT...")
+    connect_mqtt()
+    last_mqtt_connect_attempt = time.monotonic()
+    mqtt_retry_interval = 60
+    print("Fetching initial weather...")
+    fetch_weather()
+
+    # Process incoming MQTT messages (feed responses)
+    print("Processing initial feed values...")
+    for _ in range(10):
+        if io:
+            try:
+                io.loop()
+            except (MMQTTException, OSError, ValueError, RuntimeError) as e:
+                print("MQTT startup loop error:", e)
+                io = None
+                break
+        time.sleep(0.1)
+
+    # Render scene with initial feed states
+    try:
+        render_current_scene()
+    except MemoryError:
+        raise
+    except Exception as e:
+        print(f"Error rendering initial scene: {e}")
+
+    last_sync = time.monotonic()
+    sync_interval = 3600
+    last_weather_fetch = time.monotonic()
+    weather_fetch_interval = 1800  # Fetch weather every 30 minutes
+    last_reported_illumination = None
+    last_rendered_minute = None
+
+    while True:
+        now = time.monotonic()
+        if now - last_sync > sync_interval:
+            if sync_local_time():
+                last_sync = now
+
+        if now - last_weather_fetch > weather_fetch_interval:
+            fetch_weather()
+            last_weather_fetch = now
+
+        # Keep MQTT connection alive and process incoming messages
+        if io:
+            try:
+                io.loop()
+            except (MMQTTException, OSError, ValueError, RuntimeError) as e:
+                print("MQTT loop error:", e)
+                io = None
+
+        if io is None and now - last_mqtt_connect_attempt >= mqtt_retry_interval:
+            print("Retrying Adafruit IO MQTT connection...")
+            connect_mqtt()
+            last_mqtt_connect_attempt = time.monotonic()
+
+        current_time = time.struct_time(rtc.RTC().datetime)
+
+        # Apply test offset if set
+        if TEST_DAYS_OFFSET != 0:
+            timestamp = time.mktime(current_time)
+            timestamp += TEST_DAYS_OFFSET * 86400
+            current_time = time.localtime(timestamp)
+
+        minute_key = (
+            current_time.tm_year, current_time.tm_mon, current_time.tm_mday,
+            current_time.tm_hour, current_time.tm_min,
+        )
+        if minute_key != last_rendered_minute:
+            illumination_percent, lx, ly, lz, days_since_epoch, sun_lon, moon_lon = (
+                get_moon_geometry(current_time)
+            )
+            if illumination_percent != last_reported_illumination:
+                print(
+                    f"Moon illumination: {illumination_percent:.1f}% "
+                    f"at {current_time.tm_year:04d}-{current_time.tm_mon:02d}-"
+                    f"{current_time.tm_mday:02d} {current_time.tm_hour:02d}:"
+                    f"{current_time.tm_min:02d} local "
+                    f"(UTC offset {utc_offset_hours:+.1f}h, days since epoch {days_since_epoch:.5f}, "
+                    f"Sun/Moon longitude {sun_lon:.2f}/{moon_lon:.2f})"
+                )
+                last_reported_illumination = illumination_percent
+
+            render_scene(lx, ly, lz, current_time, sun_lon, moon_lon)
+            last_rendered_minute = minute_key
 
 while True:
-    now = time.monotonic()
-    if now - last_sync > sync_interval:
-        if sync_local_time():
-            last_sync = now
-
-    current_time = time.struct_time(rtc.RTC().datetime)
-
-    # Apply test offset if set (for testing different moon phases)
-    if TEST_DAYS_OFFSET != 0:
-        timestamp = time.mktime(current_time)
-        timestamp += TEST_DAYS_OFFSET * 86400  # 86400 seconds per day
-        current_time = time.localtime(timestamp)
-
-    minute_key = (
-        current_time.tm_year, current_time.tm_mon, current_time.tm_mday,
-        current_time.tm_hour, current_time.tm_min,
-    )
-    if minute_key != last_rendered_minute:
-        illumination_percent, lx, ly, lz, days_since_epoch, sun_lon, moon_lon = (
-            get_moon_geometry(current_time)
-        )
-        if illumination_percent != last_reported_illumination:
-            print(
-                f"Moon illumination: {illumination_percent:.1f}% "
-                f"at {current_time.tm_year:04d}-{current_time.tm_mon:02d}-"
-                f"{current_time.tm_mday:02d} {current_time.tm_hour:02d}:"
-                f"{current_time.tm_min:02d} local "
-                f"(UTC offset {utc_offset_hours:+.1f}h, days since epoch {days_since_epoch:.5f}, "
-                f"Sun/Moon longitude {sun_lon:.2f}/{moon_lon:.2f})"
-            )
-            last_reported_illumination = illumination_percent
-
-        render_scene(lx, ly, lz, current_time)
-        last_rendered_minute = minute_key
-
-    time.sleep(10)
+    try:
+        run_main()
+    except MemoryError as e:
+        print("Fatal memory allocation error; restarting:", e)
+        sys.print_exception(e)
+        gc.collect()
+        print("Free heap after collection:", gc.mem_free(), "bytes")
+        time.sleep(2)
+        microcontroller.reset()
