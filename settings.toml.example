@@ -2,9 +2,10 @@
 # Never commit your real settings.toml: it contains passwords and keys.
 # Keep the quotes, also around numbers: CircuitPython can't read decimals here.
 
-# WiFi (2.4 GHz)
-CIRCUITPY_WIFI_SSID = "your-wifi-name"
-CIRCUITPY_WIFI_PASSWORD = "your-wifi-password"
+# WiFi (2.4 GHz). Without the usual CIRCUITPY_ prefix, so that the startup ring
+# can show while the board connects.
+WIFI_SSID = "your-wifi-name"
+WIFI_PASSWORD = "your-wifi-password"
 
 # Adafruit IO: your username and key, from the key icon on io.adafruit.com
 AIO_USERNAME = "your-adafruit-io-username"

@@ -29,9 +29,28 @@ The code draws everything rotated 90° counter-clockwise, so mount the panel to 
 4. In Adafruit IO, create a group with the key `moonphase` and add the feeds below to it.
 5. Build a dashboard with a block for each feed you want to control.
 
-The board restarts by itself when files change. During startup, the ring has one segment per step, clockwise from the top: time, Adafruit IO, weather, feed values and moon. Gray is waiting, orange is working, turquoise is done and red has failed.
+The board restarts by itself when files change. If something doesn't work, open the serial console: it logs the WiFi, time, Adafruit IO and weather steps.
 
-If something doesn't work, open the serial console: it logs the WiFi, time, Adafruit IO and weather steps.
+## Startup ring
+
+About three seconds after power-on or reset, a ring with five segments appears. They fill in clockwise from the top:
+
+| Segment | Stage | If it turns red |
+| --- | --- | --- |
+| 1 | Connects to WiFi and sets the clock. Usually the longest stage, about 7 seconds. | Check the WiFi name and password. It retries every minute. |
+| 2 | Connects to Adafruit IO and subscribes to the feeds | Check your Adafruit IO username and key. It retries every minute. |
+| 3 | Fetches temperature, sunrise and sunset | It tries again after 30 minutes. |
+| 4 | Reads the current value of each feed | Check that every feed below exists and has a value. |
+| 5 | Calculates and draws the moon | |
+
+| Color | Meaning |
+| --- | --- |
+| Gray | Waiting |
+| Orange | Working |
+| Turquoise | Done |
+| Red | Failed; startup continues without it |
+
+The ring disappears when the moon is drawn. A single firework then means that Adafruit IO is connected and the dashboard is ready to use, normally about 17 seconds after a reset. If Adafruit IO connects later, the firework comes at the next full minute after that.
 
 ## Adafruit IO feeds
 
@@ -48,6 +67,7 @@ If something doesn't work, open the serial console: it logs the WiFi, time, Adaf
 
 ## Good to know
 
+- Use the names `WIFI_SSID` and `WIFI_PASSWORD` in `settings.toml`. The CircuitPython names `CIRCUITPY_WIFI_SSID` and `CIRCUITPY_WIFI_PASSWORD` also work, but then the board connects before the program starts and the display stays dark for about 10 seconds.
 - Only EU summer time is automatic. Elsewhere, change `UTC_STANDARD_OFFSET_HOURS` when the clocks change.
 - A fireworks show lasts about 30 seconds. The clock, brightness buttons and dashboard changes wait until it ends, and extra presses are ignored.
 - To change the show, edit the `FIREWORK` settings in `code.py`, such as `FIREWORKS_PER_SHOW` and `FIREWORKS_AT_ONCE`.

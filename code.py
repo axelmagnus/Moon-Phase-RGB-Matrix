@@ -184,23 +184,38 @@ def european_dst_active(standard_time, timezone):
     )
     return after_dst_start and before_dst_end
 
-def sync_local_time():
-    global utc_offset_hours
+def connect_wifi(attempts=1):
+    """Connect to WiFi unless already connected; return True when online."""
+    if wifi.radio.connected:
+        return True
 
-    ssid = os.getenv("CIRCUITPY_WIFI_SSID")
-    password = os.getenv("CIRCUITPY_WIFI_PASSWORD")
-    tz = os.getenv("TIMEZONE", "Europe/Stockholm")
-
+    # With the CIRCUITPY_ names, CircuitPython connects before code.py starts,
+    # which leaves the display dark for several seconds.
+    ssid = os.getenv("WIFI_SSID") or os.getenv("CIRCUITPY_WIFI_SSID")
+    password = os.getenv("WIFI_PASSWORD") or os.getenv("CIRCUITPY_WIFI_PASSWORD")
     if not ssid:
         print("WiFi SSID missing from settings.toml!")
         return False
 
-    try:
-        if not wifi.radio.connected:
+    for attempt in range(1, attempts + 1):
+        try:
             print(f"Connecting to WiFi: {ssid}...")
-            wifi.radio.connect(ssid, password)
+            wifi.radio.connect(ssid, password or "")
             print("WiFi Connected! IP:", wifi.radio.ipv4_address)
+            return True
+        except (OSError, ValueError, RuntimeError) as e:
+            print(f"WiFi attempt {attempt} failed:", e)
+    return False
 
+def sync_local_time():
+    global utc_offset_hours
+
+    tz = os.getenv("TIMEZONE", "Europe/Stockholm")
+
+    if not connect_wifi(attempts=3):
+        return False
+
+    try:
         gc.collect()
         pool = socketpool.SocketPool(wifi.radio)
         ntp = adafruit_ntp.NTP(pool, tz_offset=UTC_STANDARD_OFFSET_HOURS)
@@ -372,7 +387,7 @@ def connect_mqtt():
 
     try:
         gc.collect()
-        if not wifi.radio.connected:
+        if not connect_wifi():
             print("WiFi not connected, cannot connect to MQTT")
             return False
 
@@ -1423,6 +1438,7 @@ def run_startup_step(step, action):
     set_startup_step(step, STARTUP_WORKING)
     result = action()
     set_startup_step(step, STARTUP_DONE if result else STARTUP_FAILED)
+    return result
 
 def hide_startup_ring():
     global startup_grid
@@ -1458,7 +1474,7 @@ def run_main():
 
     show_startup_ring()
     print("Initializing System...")
-    run_startup_step(0, sync_local_time)
+    time_synced = run_startup_step(0, sync_local_time)
     print("Connecting to Adafruit IO MQTT...")
     run_startup_step(1, connect_mqtt)
     last_mqtt_connect_attempt = time.monotonic()
@@ -1471,17 +1487,21 @@ def run_main():
     set_startup_step(4, STARTUP_WORKING)
     ready_firework_pending = True
 
-    last_sync = time.monotonic()
     sync_interval = 3600
+    sync_retry_interval = 60
+    next_sync = time.monotonic() + (
+        sync_interval if time_synced else sync_retry_interval
+    )
     last_weather_fetch = time.monotonic()
     weather_fetch_interval = 1800  # Fetch weather every 30 minutes
     last_rendered_minute = None
     while True:
         handle_brightness_buttons()
         now = time.monotonic()
-        if now - last_sync > sync_interval:
-            if sync_local_time():
-                last_sync = now
+        if now >= next_sync:
+            next_sync = now + (
+                sync_interval if sync_local_time() else sync_retry_interval
+            )
 
         if now - last_weather_fetch > weather_fetch_interval:
             if fetch_weather():
