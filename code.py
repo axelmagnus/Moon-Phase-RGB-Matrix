@@ -168,8 +168,7 @@ FONT_4x6 = {
 # ----------------------------------------------------------------------
 # Hardware Matrix Setup
 # ----------------------------------------------------------------------
-displayio.release_displays()
-
+# This also releases the display from an earlier run.
 matrix = Matrix(width=32, height=32, bit_depth=6)
 display = matrix.display
 display.brightness = 1.0

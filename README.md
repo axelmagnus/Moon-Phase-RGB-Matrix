@@ -2,7 +2,7 @@
 
 A 32x32 LED moon that shows tonight's real moon phase, tilted the way it looks from where you live. It runs CircuitPython on an Adafruit MatrixPortal S3 and is controlled from an Adafruit IO dashboard.
 
-**Current CircuitPython version:** 10.3.1
+**Current CircuitPython version:** 11.0.1
 
 ## Features
 
@@ -28,7 +28,7 @@ The code draws everything rotated 90° counter-clockwise, so mount the panel to 
 
 ## Setup
 
-1. Install [CircuitPython for the MatrixPortal S3](https://circuitpython.org/board/adafruit_matrixportal_s3/). This project runs on 10.3.1.
+1. Install [CircuitPython for the MatrixPortal S3](https://circuitpython.org/board/adafruit_matrixportal_s3/). This project runs on 11.0.1, and the libraries in `lib` are from the matching 11.x bundle.
 2. Copy `code.py` and the `lib` folder to the `CIRCUITPY` drive.
 3. Copy `settings.toml.example` to the drive, rename it `settings.toml`, and fill in your values.
 4. In Adafruit IO, create a group with the key `moonphase` and add the feeds below to it.
