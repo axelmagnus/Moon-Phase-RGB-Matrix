@@ -2,14 +2,17 @@
 
 A 32x32 LED moon that shows tonight's real moon phase, tilted the way it looks from where you live. It runs CircuitPython on an Adafruit MatrixPortal S3 and is controlled from an Adafruit IO dashboard.
 
+**Current CircuitPython version:** 10.3.1
+
 ## Features
 
 - **Moon:** phase and tilt are calculated on the board from the time and your location, and redrawn every minute.
 - **Clock:** hours in the top corners and minutes in the bottom corners, in any color. Optional analog hands can be drawn over the moon.
 - **Extra info:** temperature, days until the next full moon, and sunrise and sunset times.
 - **Brightness:** set it from the dashboard or with the UP and DOWN buttons on the board (20% per press). A button press briefly shows the new value on the matrix and sends it to the dashboard.
-- **Fireworks:** a dashboard button starts a show of 10 rockets, launched at random intervals with at most four in the air. Each one bursts in one of four random styles and three of 14 colors, at full brightness while the moon dims behind it.
+- **Fireworks:** a dashboard button starts a show of 10 rockets, launched at random intervals with at most four in the air. Each one bursts in one of four random styles and three of 14 colors, at full brightness over a dimmed moon. Extra info and analog hands are hidden during the show and come back afterwards.
 - **Startup indicator:** a ring shows progress until the moon appears, then a single firework means the dashboard is connected and ready.
+- **Automatic restart:** a watchdog restarts the board if the program hangs for 90 seconds, and a crash restarts it after 10 seconds.
 - **Automatic time:** synced over the internet every hour, with EU summer time handled for you.
 
 ## What you need
@@ -23,7 +26,7 @@ The code draws everything rotated 90° counter-clockwise, so mount the panel to 
 
 ## Setup
 
-1. Install [CircuitPython for the MatrixPortal S3](https://circuitpython.org/board/adafruit_matrixportal_s3/). This project is tested with 10.3.1.
+1. Install [CircuitPython for the MatrixPortal S3](https://circuitpython.org/board/adafruit_matrixportal_s3/). This project runs on 10.3.1.
 2. Copy `code.py` and the `lib` folder to the `CIRCUITPY` drive.
 3. Copy `settings.toml.example` to the drive, rename it `settings.toml`, and fill in your values.
 4. In Adafruit IO, create a group with the key `moonphase` and add the feeds below to it.
@@ -50,7 +53,7 @@ About three seconds after power-on or reset, a ring with five segments appears. 
 | Turquoise | Done |
 | Red | Failed; startup continues without it |
 
-The ring disappears when the moon is drawn. A single firework then means that Adafruit IO is connected and the dashboard is ready to use, normally about 17 seconds after a reset. If Adafruit IO connects later, the firework comes at the next full minute after that.
+The ring disappears when the moon is drawn. A single firework then means that Adafruit IO is connected and the dashboard is ready to use, normally about 17 seconds after a reset. If Adafruit IO connects later, the firework comes as soon as the feed values have arrived. Extra info and analog hands stay hidden until it has burned out.
 
 ## Adafruit IO feeds
 
@@ -64,6 +67,7 @@ The ring disappears when the moon is drawn. A single firework then means that Ad
 | `brightness` | Slider | `0` to `100` | Sets the brightness in percent; `0` is off |
 | `color` | Color picker | `#RRGGBB` | Sets the color of the clock digits; black hides them |
 | `explode` | Momentary button | `1` pressed, `0` released | Starts a fireworks show |
+| `clear` | Momentary button | `1` pressed, `0` released | Turns off `temp`, `fullmoon`, `sun` and `showall`, on the matrix and on the dashboard |
 
 ## Good to know
 
@@ -71,5 +75,6 @@ The ring disappears when the moon is drawn. A single firework then means that Ad
 - Only EU summer time is automatic. Elsewhere, change `UTC_STANDARD_OFFSET_HOURS` when the clocks change.
 - A fireworks show lasts about 30 seconds. The clock, brightness buttons and dashboard changes wait until it ends, and extra presses are ignored.
 - To change the show, edit the `FIREWORK` settings in `code.py`, such as `FIREWORKS_PER_SHOW` and `FIREWORKS_AT_ONCE`.
+- After a hang, the serial console says "Restarted by the watchdog after a hang". After a crash, it shows the error before the restart. Pressing Ctrl-C stops the program without a restart.
 - Temperature, sunrise and sunset come from [Open-Meteo](https://open-meteo.com), which receives the coordinates in your settings. They update every 30 minutes and need no API key.
 - The connection to Adafruit IO uses MQTT on port 1883, which is not encrypted, so your Adafruit IO key is sent in plain text. Use a network you trust.

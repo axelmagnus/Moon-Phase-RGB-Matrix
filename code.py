@@ -3,7 +3,8 @@ import time
 import math
 import random
 import gc
-import sys
+import supervisor
+import traceback
 import board
 import keypad
 import microcontroller
@@ -16,6 +17,7 @@ import rtc
 import array
 import bitmaptools
 import displayio
+from watchdog import WatchDogMode
 from adafruit_matrixportal.matrix import Matrix
 from adafruit_io.adafruit_io import IO_MQTT
 from adafruit_minimqtt.adafruit_minimqtt import MQTT, MMQTTException
@@ -26,7 +28,23 @@ AIO_KEY = os.getenv("AIO_KEY")
 AIO_GROUP = "moonphase"
 MQTT_POLL_TIME = 0.1  # Seconds to wait for a message in each io.loop()
 AIO_FEEDS = ["temp", "fullmoon", "aclock", "sun", "showall", "brightness",
-             "color", "explode"]
+             "color", "explode", "clear"]
+MOMENTARY_FEEDS = ("explode", "clear")  # Buttons: act on a press, keep no state
+CLEAR_FEEDS = ("temp", "fullmoon", "sun", "showall")  # Turned off by "clear"
+
+# Restart the board if the program hangs for this many seconds. It must be
+# longer than any single network call can block.
+WATCHDOG_TIMEOUT = 90
+CRASH_RESTART_DELAY = 10  # Seconds to read the error before a restart
+
+def start_watchdog():
+    # Saving a file stops the watchdog, but Ctrl-C does not; see the end.
+    microcontroller.watchdog.timeout = WATCHDOG_TIMEOUT
+    microcontroller.watchdog.mode = WatchDogMode.RESET
+
+def feed_watchdog():
+    if microcontroller.watchdog.mode is not None:
+        microcontroller.watchdog.feed()
 
 # Location Configuration
 LOCATION_LATITUDE = float(os.getenv("LOCATION_LATITUDE", "55.60"))
@@ -198,6 +216,7 @@ def connect_wifi(attempts=1):
         return False
 
     for attempt in range(1, attempts + 1):
+        feed_watchdog()
         try:
             print(f"Connecting to WiFi: {ssid}...")
             wifi.radio.connect(ssid, password or "")
@@ -252,6 +271,7 @@ io = None
 feed_overlay_dirty = []
 analog_hand_pixels = bytearray(32 * 32)
 rendered_aclock_enabled = False
+overlays_visible = False  # Feed text and hands stay hidden during fireworks
 cached_days_until_full_moon = 0.0
 last_rendered_clock_time = None
 
@@ -347,6 +367,16 @@ def set_clock_color(payload):
     apply_clock_color(current_brightness / 100.0)
     return True
 
+def clear_data_feeds():
+    """Turn off all data on the matrix and its toggles on the dashboard."""
+    active = [feed for feed in CLEAR_FEEDS if aio_feeds.get(feed) == "ON"]
+    for feed_name in active:
+        aio_feeds[feed_name] = "OFF"
+        mark_feed_overlay_dirty(feed_name)
+    for feed_name in active:
+        io.publish(f"{AIO_GROUP}.{feed_name}", "OFF")
+    print("Cleared:", ", ".join(active) or "nothing was on")
+
 def on_message(client, feed_id, payload):
     """Callback when a feed message arrives."""
     global aio_feeds
@@ -365,10 +395,13 @@ def on_message(client, feed_id, payload):
         elif feed_name == "color":
             if previous_value != payload:
                 set_clock_color(payload)
-        elif feed_name == "explode":
+        elif feed_name in MOMENTARY_FEEDS:
             # A momentary button also sends a release value; ignore that.
             if payload.strip().upper() not in ("", "0", "OFF", "FALSE"):
-                launch_fireworks()
+                if feed_name == "explode":
+                    launch_fireworks()
+                else:
+                    clear_data_feeds()
         elif feed_name in AIO_FEEDS and previous_value != payload:
             mark_feed_overlay_dirty(feed_name)
             if feed_name == "aclock":
@@ -399,6 +432,7 @@ def connect_mqtt():
             username=AIO_USERNAME,
             password=AIO_KEY,
             socket_pool=pool,
+            connect_retries=1,  # The main loop retries every minute
         )
 
         # Wrap with IO_MQTT for Adafruit IO convenience methods
@@ -410,10 +444,11 @@ def connect_mqtt():
 
         # Subscribe to all feeds
         for feed_name in AIO_FEEDS:
+            feed_watchdog()
             feed_id = f"{AIO_GROUP}.{feed_name}"
             io.subscribe(feed_id)
-            # Do not replay the last "explode" press on every (re)connect.
-            if feed_name != "explode":
+            # Do not replay the last button press on every (re)connect.
+            if feed_name not in MOMENTARY_FEEDS:
                 mqtt_client.publish(
                     f"{AIO_USERNAME}/f/{feed_id}/get",
                     "",
@@ -772,7 +807,12 @@ def draw_digit(char, start_x, start_y, color_index=254, transparent=False):
 CRESCENT_WIDTH_SCALE = 1.16
 
 def feature_enabled(feed_name):
-    return aio_feeds.get(feed_name) == "ON" or aio_feeds.get("showall") == "ON"
+    return overlays_visible and (
+        aio_feeds.get(feed_name) == "ON" or aio_feeds.get("showall") == "ON"
+    )
+
+def aclock_active():
+    return overlays_visible and aio_feeds.get("aclock") == "ON"
 
 def draw_text(text, start_y, color_index=254):
     start_x = (33 - len(text) * 5) // 2
@@ -1011,7 +1051,10 @@ def clear_analog_clock():
 
 def show_analog_clock():
     global rendered_aclock_enabled
-    if rendered_aclock_enabled or last_rendered_clock_time is None:
+    if (
+        rendered_aclock_enabled or not overlays_visible or
+        last_rendered_clock_time is None
+    ):
         return
 
     render_feed_overlays(
@@ -1020,6 +1063,22 @@ def show_analog_clock():
     )
     draw_analog_clock(last_rendered_clock_time)
     rendered_aclock_enabled = True
+
+def hide_overlays():
+    """Leave only the moon and the corner clock."""
+    global overlays_visible
+    overlays_visible = False
+    clear_analog_clock()
+    render_feed_overlays(cached_days_until_full_moon)
+
+def reveal_overlays():
+    """Show the chosen feed text or analog hands again."""
+    global overlays_visible
+    overlays_visible = True
+    if aclock_active():
+        show_analog_clock()
+    else:
+        render_feed_overlays(cached_days_until_full_moon)
 
 def render_scene(lx, ly, lz, t, days_until_full_moon):
     if lz < 0:
@@ -1071,7 +1130,7 @@ def render_scene(lx, ly, lz, t, days_until_full_moon):
             if bitmap[rx, ry] != color:
                 bitmap[rx, ry] = color
 
-    aclock_enabled = aio_feeds.get("aclock") == "ON"
+    aclock_enabled = aclock_active()
     for i in range(len(analog_hand_pixels)):
         analog_hand_pixels[i] = 0
     render_feed_overlays(
@@ -1299,6 +1358,7 @@ def animate_fireworks(layer, shades, count):
     previous = 0.0
 
     while True:
+        feed_watchdog()
         now = (time.monotonic_ns() - start) / 1e9
         dt = now - previous
         previous = now
@@ -1352,7 +1412,8 @@ def animate_fireworks(layer, shades, count):
 def launch_fireworks(count=FIREWORKS_PER_SHOW):
     """Play one show; blocks until the last firework has burned out.
 
-    Fireworks always use full brightness. Only the moon dims behind them.
+    Fireworks always use full brightness over a dimmed moon. Feed text and
+    analog hands are hidden meanwhile.
     """
     global last_firework_end
 
@@ -1361,6 +1422,8 @@ def launch_fireworks(count=FIREWORKS_PER_SHOW):
         return
 
     hide_brightness_readout()
+    reveal_afterwards = overlays_visible  # Still hidden during startup
+    hide_overlays()
     brightness = current_brightness / 100.0
     layer_added = False
     try:
@@ -1381,11 +1444,13 @@ def launch_fireworks(count=FIREWORKS_PER_SHOW):
         animate_fireworks(layer, shades, count)
     except Exception as e:
         print("Fireworks failed:", e)
-        sys.print_exception(e)
+        traceback.print_exception(e)
     finally:
         if layer_added:
             group.pop()
         set_palette_brightness(brightness)
+        if reveal_afterwards:
+            reveal_overlays()
         display.auto_refresh = True
         last_firework_end = time.monotonic()
 
@@ -1436,6 +1501,7 @@ def set_startup_step(step, state):
 def run_startup_step(step, action):
     """Run a blocking startup action while its segment shows progress."""
     set_startup_step(step, STARTUP_WORKING)
+    feed_watchdog()
     result = action()
     set_startup_step(step, STARTUP_DONE if result else STARTUP_FAILED)
     return result
@@ -1450,7 +1516,7 @@ def read_initial_feeds():
     """Wait briefly until every feed has sent its current value."""
     global io
 
-    expected = [feed for feed in AIO_FEEDS if feed != "explode"]
+    expected = [feed for feed in AIO_FEEDS if feed not in MOMENTARY_FEEDS]
     deadline = time.monotonic() + 5.0
     while io and time.monotonic() < deadline:
         try:
@@ -1472,6 +1538,12 @@ def run_main():
     global io, rendered_aclock_enabled, cached_days_until_full_moon
     global last_rendered_clock_time
 
+    if (
+        supervisor.runtime.run_reason == supervisor.RunReason.STARTUP and
+        microcontroller.cpu.reset_reason == microcontroller.ResetReason.WATCHDOG
+    ):
+        print("Restarted by the watchdog after a hang")
+    start_watchdog()
     show_startup_ring()
     print("Initializing System...")
     time_synced = run_startup_step(0, sync_local_time)
@@ -1496,18 +1568,21 @@ def run_main():
     weather_fetch_interval = 1800  # Fetch weather every 30 minutes
     last_rendered_minute = None
     while True:
+        feed_watchdog()
         handle_brightness_buttons()
         now = time.monotonic()
         if now >= next_sync:
             next_sync = now + (
                 sync_interval if sync_local_time() else sync_retry_interval
             )
+            feed_watchdog()
 
         if now - last_weather_fetch > weather_fetch_interval:
             if fetch_weather():
                 mark_feed_overlay_dirty("temp")
                 mark_feed_overlay_dirty("sun")
             last_weather_fetch = now
+            feed_watchdog()
 
         # io.loop() blocks for a moment, so pause it while the buttons are in
         # use to keep repeated presses responsive.
@@ -1525,7 +1600,8 @@ def run_main():
 
         if io is None and now - last_mqtt_connect_attempt >= mqtt_retry_interval:
             print("Retrying Adafruit IO MQTT connection...")
-            connect_mqtt()
+            if connect_mqtt():
+                read_initial_feeds()
             last_mqtt_connect_attempt = time.monotonic()
 
         current_time = time.struct_time(rtc.RTC().datetime)
@@ -1563,18 +1639,13 @@ def run_main():
                 current_time,
                 cached_days_until_full_moon,
             )
-            rendered_aclock_enabled = aio_feeds.get("aclock") == "ON"
+            rendered_aclock_enabled = aclock_active()
             last_rendered_clock_time = current_time
             last_rendered_minute = minute_key
             feed_overlay_dirty.clear()
             hide_startup_ring()
-            if ready_firework_pending and io:
-                # One firework means the feeds are live and ready for use.
-                ready_firework_pending = False
-                print("Ready")
-                launch_fireworks(1)
         elif feed_overlay_dirty:
-            requested_aclock_enabled = aio_feeds.get("aclock") == "ON"
+            requested_aclock_enabled = aclock_active()
             if requested_aclock_enabled == rendered_aclock_enabled:
                 if not rendered_aclock_enabled:
                     render_feed_overlays(
@@ -1583,13 +1654,28 @@ def run_main():
                     )
                 feed_overlay_dirty.clear()
 
-while True:
+        if ready_firework_pending and io:
+            # One firework over the plain moon means the feeds are live.
+            ready_firework_pending = False
+            print("Ready")
+            launch_fireworks(1)
+            reveal_overlays()
+
+def restart_after_crash(error):
+    print("Program crashed:", repr(error))
+    traceback.print_exception(error)
+    gc.collect()
+    print("Free heap:", gc.mem_free(), "bytes")
+    print(f"Restarting in {CRASH_RESTART_DELAY} seconds")
+    time.sleep(CRASH_RESTART_DELAY)
+    microcontroller.reset()
+
+try:
     try:
         run_main()
-    except MemoryError as e:
-        print("Fatal memory allocation error; restarting:", e)
-        sys.print_exception(e)
-        gc.collect()
-        print("Free heap after collection:", gc.mem_free(), "bytes")
-        time.sleep(2)
-        microcontroller.reset()
+    except Exception as e:
+        restart_after_crash(e)
+except KeyboardInterrupt:
+    # Ctrl-C opens the console; do not let the watchdog restart the board.
+    microcontroller.watchdog.mode = None
+    raise
