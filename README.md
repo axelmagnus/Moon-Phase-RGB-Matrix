@@ -7,8 +7,9 @@ A 32x32 LED moon that shows tonight's real moon phase, tilted the way it looks f
 - **Moon:** phase and tilt are calculated on the board from the time and your location, and redrawn every minute.
 - **Clock:** hours in the top corners and minutes in the bottom corners, in any color. Optional analog hands can be drawn over the moon.
 - **Extra info:** temperature, days until the next full moon, and sunrise and sunset times.
-- **Brightness:** set it from the dashboard or with the UP and DOWN buttons on the board (20% per press). Button changes are sent back to the dashboard.
-- **Fireworks:** a dashboard button starts a show of 10 rockets, launched at random intervals with at most two in the air. Each one bursts in one of four random styles, at full brightness while the moon dims behind it.
+- **Brightness:** set it from the dashboard or with the UP and DOWN buttons on the board (20% per press). A button press briefly shows the new value on the matrix and sends it to the dashboard.
+- **Fireworks:** a dashboard button starts a show of 10 rockets, launched at random intervals with at most four in the air. Each one bursts in one of four random styles and three of 14 colors, at full brightness while the moon dims behind it.
+- **Startup indicator:** a ring shows progress until the moon appears, then a single firework means the dashboard is connected and ready.
 - **Automatic time:** synced over the internet every hour, with EU summer time handled for you.
 
 ## What you need
@@ -28,7 +29,9 @@ The code draws everything rotated 90° counter-clockwise, so mount the panel to 
 4. In Adafruit IO, create a group with the key `moonphase` and add the feeds below to it.
 5. Build a dashboard with a block for each feed you want to control.
 
-The board restarts by itself when files change. If something doesn't work, open the serial console: it logs the WiFi, time, Adafruit IO and weather steps.
+The board restarts by itself when files change. During startup, the ring has one segment per step, clockwise from the top: time, Adafruit IO, weather, feed values and moon. Gray is waiting, orange is working, turquoise is done and red has failed.
+
+If something doesn't work, open the serial console: it logs the WiFi, time, Adafruit IO and weather steps.
 
 ## Adafruit IO feeds
 
@@ -46,7 +49,6 @@ The board restarts by itself when files change. If something doesn't work, open 
 ## Good to know
 
 - Only EU summer time is automatic. Elsewhere, change `UTC_STANDARD_OFFSET_HOURS` when the clocks change.
-- Brightness changes can take about a second to show.
 - A fireworks show lasts about 30 seconds. The clock, brightness buttons and dashboard changes wait until it ends, and extra presses are ignored.
 - To change the show, edit the `FIREWORK` settings in `code.py`, such as `FIREWORKS_PER_SHOW` and `FIREWORKS_AT_ONCE`.
 - Temperature, sunrise and sunset come from [Open-Meteo](https://open-meteo.com), which receives the coordinates in your settings. They update every 30 minutes and need no API key.

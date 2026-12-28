@@ -24,6 +24,7 @@ from adafruit_minimqtt.adafruit_minimqtt import MQTT, MMQTTException
 AIO_USERNAME = os.getenv("AIO_USERNAME")
 AIO_KEY = os.getenv("AIO_KEY")
 AIO_GROUP = "moonphase"
+MQTT_POLL_TIME = 0.1  # Seconds to wait for a message in each io.loop()
 AIO_FEEDS = ["temp", "fullmoon", "aclock", "sun", "showall", "brightness",
              "color", "explode"]
 
@@ -37,6 +38,7 @@ MAX_BRIGHTNESS = 1
 GAMMA = 2.2
 BRIGHTNESS_STEP = 20  # Percent per UP/DOWN button press
 BRIGHTNESS_PUBLISH_DELAY = 2.0  # Seconds after the last press
+BRIGHTNESS_SHOW_TIME = 2.0  # Seconds the number stays after a press
 MOON_MAX_INTENSITY = 220
 CLOCK_DIGIT_COLOR = 221
 MINUTE_HAND_SHADE_MIN = 222
@@ -300,6 +302,9 @@ def handle_brightness_buttons():
         if brightness != current_brightness:
             set_display_brightness(brightness)
             brightness_publish_pending = True
+        show_brightness_readout()
+    elif time.monotonic() - last_brightness_press >= BRIGHTNESS_SHOW_TIME:
+        hide_brightness_readout()
 
 def publish_brightness():
     """Send the button-selected brightness to its Adafruit IO feed."""
@@ -400,6 +405,11 @@ def connect_mqtt():
                 )
             print(f"Subscribed to {feed_id}")
 
+        # Connecting needs the library's default one second socket timeout, but
+        # with it every io.loop() blocks for up to two seconds. There is no
+        # public way to shorten it once connected.
+        mqtt_client._sock.settimeout(MQTT_POLL_TIME)
+        mqtt_client._socket_timeout = MQTT_POLL_TIME
         return True
 
     except MemoryError:
@@ -823,6 +833,61 @@ def is_digital_clock_pixel(x, y):
         (source_y < 6 or source_y >= 26)
     )
 
+# Two layers above the scene: the plain moon and clock digits, which hide all
+# other text and the analog hands, and the brightness number on top.
+readout_group = None
+
+def show_brightness_readout():
+    """Show the current brightness as a large number over the moon."""
+    global readout_group
+
+    hide_brightness_readout()
+    cover = displayio.Bitmap(32, 32, 256)
+    for y in range(32):
+        for x in range(32):
+            rx, ry = rotate_coords_ccw(x, y)
+            if is_digital_clock_pixel(rx, ry):
+                cover[rx, ry] = bitmap[rx, ry]
+            else:
+                cover[rx, ry] = moon_frame[y * 32 + x]
+
+    # Keep the number readable even when the display is dimmed to 0%.
+    level = max(0.15, current_brightness / 100.0)
+    colors = displayio.Palette(3)
+    colors.make_transparent(0)
+    colors[1] = 0x000000  # Outline, for contrast against the moon
+    colors[2] = (int(255 * level) << 16) | (int(90 * level) << 8)
+
+    number = displayio.Bitmap(32, 32, 3)
+    text = f"{current_brightness:.0f}"
+    left = (34 - len(text) * 10) // 2
+    pixels = []
+    for i, char in enumerate(text):
+        for row in range(12):
+            for col in range(8):
+                if FONT_4x6[char][row // 2][col // 2]:
+                    pixels.append((left + i * 10 + col, 10 + row))
+    for x, y in pixels:
+        for oy in (-1, 0, 1):
+            for ox in (-1, 0, 1):
+                if 0 <= x + ox < 32:
+                    rx, ry = rotate_coords_ccw(x + ox, y + oy)
+                    number[rx, ry] = 1
+    for x, y in pixels:
+        rx, ry = rotate_coords_ccw(x, y)
+        number[rx, ry] = 2
+
+    readout_group = displayio.Group()
+    readout_group.append(displayio.TileGrid(cover, pixel_shader=palette))
+    readout_group.append(displayio.TileGrid(number, pixel_shader=colors))
+    group.append(readout_group)
+
+def hide_brightness_readout():
+    global readout_group
+    if readout_group is not None:
+        group.remove(readout_group)
+        readout_group = None
+
 def draw_aa_clock_hand(
     start_x,
     start_y,
@@ -1015,14 +1080,26 @@ def render_scene(lx, ly, lz, t, days_until_full_moon):
 # Drawn on a transparent layer above the scene, so nothing needs redrawing.
 FIREWORK_LAUNCH_TIME = 1.5
 FIREWORKS_PER_SHOW = 10
-FIREWORKS_AT_ONCE = 2
+FIREWORKS_AT_ONCE = 4  # At most 4; the shade table has no room for more
 FIREWORK_MIN_INTERVAL = 0.5  # Random seconds between launches; a launch also
 FIREWORK_MAX_INTERVAL = 4.0  # waits until fewer than FIREWORKS_AT_ONCE fly
 FIREWORK_MOON_LEVEL = 0.3  # Moon dimming during fireworks; 1.0 = no dimming
 FIREWORK_LEVELS = 15  # Shades per color; a pixel is ramp * 16 + shade
 FIREWORK_COLORS = (
-    (255, 30, 20), (255, 90, 0), (255, 170, 20), (40, 255, 40),
-    (0, 220, 160), (30, 90, 255), (150, 40, 255), (255, 30, 140),
+    (255, 20, 10),    # Red
+    (255, 60, 0),     # Orange
+    (255, 120, 0),    # Amber
+    (255, 190, 10),   # Gold
+    (190, 255, 0),    # Lime
+    (30, 255, 30),    # Green
+    (0, 255, 110),    # Mint
+    (0, 255, 220),    # Turquoise
+    (0, 150, 255),    # Sky blue
+    (20, 50, 255),    # Blue
+    (110, 30, 255),   # Violet
+    (200, 20, 255),   # Purple
+    (255, 20, 170),   # Magenta
+    (255, 90, 120),   # Pink
 )
 last_firework_end = -10.0
 
@@ -1120,7 +1197,7 @@ class Firework:
 
         first_ramp = 2 + slot * 3  # Ramps 0 and 1 are shared
         first = random.randint(0, len(FIREWORK_COLORS) - 1)
-        step = random.randint(1, 3)
+        step = random.randint(2, 6)  # Keeps the three colors distinct
         for i in range(3):
             shades.set_ramp(
                 first_ramp + i,
@@ -1183,7 +1260,7 @@ class Firework:
                     alive.append(ember)
             self.embers = alive
 
-def animate_fireworks(layer, shades):
+def animate_fireworks(layer, shades, count):
     levels = bytearray(32 * 32)  # Same pixel order as the layer
     colors = array.array("H", [0] * (32 * 32))  # 0 is transparent
     # The scene stands still during a show, so read it once.
@@ -1212,7 +1289,7 @@ def animate_fireworks(layer, shades):
         previous = now
 
         active = [firework for firework in active if now < firework.end]
-        if launched >= FIREWORKS_PER_SHOW:
+        if launched >= count:
             if not active:
                 break
         elif now >= next_launch and len(active) < FIREWORKS_AT_ONCE:
@@ -1257,7 +1334,7 @@ def animate_fireworks(layer, shades):
 
     print(f"Fireworks done: {now:.0f}s, {frames / now:.0f} fps")
 
-def launch_fireworks():
+def launch_fireworks(count=FIREWORKS_PER_SHOW):
     """Play one show; blocks until the last firework has burned out.
 
     Fireworks always use full brightness. Only the moon dims behind them.
@@ -1268,6 +1345,7 @@ def launch_fireworks():
     if time.monotonic() - last_firework_end < 0.5:
         return
 
+    hide_brightness_readout()
     brightness = current_brightness / 100.0
     layer_added = False
     try:
@@ -1285,7 +1363,7 @@ def launch_fireworks():
         set_palette_brightness(brightness, FIREWORK_MOON_LEVEL)
         group.append(firework_grid)
         layer_added = True
-        animate_fireworks(layer, shades)
+        animate_fireworks(layer, shades, count)
     except Exception as e:
         print("Fireworks failed:", e)
         sys.print_exception(e)
@@ -1296,6 +1374,80 @@ def launch_fireworks():
         display.auto_refresh = True
         last_firework_end = time.monotonic()
 
+# ----------------------------------------------------------------------
+# Startup Indicator
+# ----------------------------------------------------------------------
+# A ring with one segment per startup step, shown until the moon appears.
+STARTUP_STEPS = 5  # Time, Adafruit IO, weather, feed values, moon
+STARTUP_WAITING = 1
+STARTUP_WORKING = 2
+STARTUP_DONE = 3
+STARTUP_FAILED = 4
+startup_grid = None
+
+def show_startup_ring():
+    global startup_grid
+    if startup_grid is not None:
+        return
+    colors = displayio.Palette(5)
+    colors.make_transparent(0)
+    colors[STARTUP_WAITING] = 0x101010
+    colors[STARTUP_WORKING] = 0xFF7000
+    colors[STARTUP_DONE] = 0x00A0A0
+    colors[STARTUP_FAILED] = 0xC00000
+    startup_grid = displayio.TileGrid(
+        displayio.Bitmap(32, 32, 5), pixel_shader=colors
+    )
+    group.append(startup_grid)
+    for step in range(STARTUP_STEPS):
+        set_startup_step(step, STARTUP_WAITING)
+
+def set_startup_step(step, state):
+    """Color one ring segment, clockwise from the top."""
+    if startup_grid is None:
+        return
+    for y in range(32):
+        for x in range(32):
+            dx = x - 15.5
+            dy = y - 15.5
+            if not 100.0 <= dx * dx + dy * dy <= 156.0:
+                continue
+            turn = (math.atan2(dx, -dy) / (2.0 * math.pi)) % 1.0 * STARTUP_STEPS
+            # Leave a small gap between the segments.
+            if int(turn) == step and 0.08 < turn - step < 0.92:
+                rx, ry = rotate_coords_ccw(x, y)
+                startup_grid.bitmap[rx, ry] = state
+
+def run_startup_step(step, action):
+    """Run a blocking startup action while its segment shows progress."""
+    set_startup_step(step, STARTUP_WORKING)
+    result = action()
+    set_startup_step(step, STARTUP_DONE if result else STARTUP_FAILED)
+
+def hide_startup_ring():
+    global startup_grid
+    if startup_grid is not None:
+        group.remove(startup_grid)
+        startup_grid = None
+
+def read_initial_feeds():
+    """Wait briefly until every feed has sent its current value."""
+    global io
+
+    expected = [feed for feed in AIO_FEEDS if feed != "explode"]
+    deadline = time.monotonic() + 5.0
+    while io and time.monotonic() < deadline:
+        try:
+            io.loop(timeout=MQTT_POLL_TIME)
+        except (MMQTTException, OSError, ValueError, RuntimeError) as e:
+            print("MQTT startup loop error:", e)
+            io = None
+            break
+        if all([feed in aio_feeds for feed in expected]):
+            return True
+    print("Not all feed values arrived; continuing")
+    return False
+
 # Main Loop
 # TEST_DAYS_OFFSET: Set to 14 to test full moon (or any number of days to test different phases)
 TEST_DAYS_OFFSET = 0
@@ -1304,32 +1456,25 @@ def run_main():
     global io, rendered_aclock_enabled, cached_days_until_full_moon
     global last_rendered_clock_time
 
+    show_startup_ring()
     print("Initializing System...")
-    sync_local_time()
+    run_startup_step(0, sync_local_time)
     print("Connecting to Adafruit IO MQTT...")
-    connect_mqtt()
+    run_startup_step(1, connect_mqtt)
     last_mqtt_connect_attempt = time.monotonic()
     mqtt_retry_interval = 60
     print("Fetching initial weather...")
-    fetch_weather()
-
-    # Process incoming MQTT messages (feed responses)
+    run_startup_step(2, fetch_weather)
     print("Processing initial feed values...")
-    for _ in range(10):
-        if io:
-            try:
-                io.loop()
-            except (MMQTTException, OSError, ValueError, RuntimeError) as e:
-                print("MQTT startup loop error:", e)
-                io = None
-                break
-        time.sleep(0.1)
+    run_startup_step(3, read_initial_feeds)
+    print("Calculating the moon...")
+    set_startup_step(4, STARTUP_WORKING)
+    ready_firework_pending = True
 
     last_sync = time.monotonic()
     sync_interval = 3600
     last_weather_fetch = time.monotonic()
     weather_fetch_interval = 1800  # Fetch weather every 30 minutes
-    last_reported_illumination = None
     last_rendered_minute = None
     while True:
         handle_brightness_buttons()
@@ -1344,8 +1489,8 @@ def run_main():
                 mark_feed_overlay_dirty("sun")
             last_weather_fetch = now
 
-        # io.loop() blocks for about a second, so pause it while the buttons
-        # are in use to keep repeated presses responsive.
+        # io.loop() blocks for a moment, so pause it while the buttons are in
+        # use to keep repeated presses responsive.
         if now - last_brightness_press < BRIGHTNESS_PUBLISH_DELAY:
             time.sleep(0.02)
         elif io:
@@ -1353,7 +1498,7 @@ def run_main():
             try:
                 if brightness_publish_pending:
                     publish_brightness()
-                io.loop()
+                io.loop(timeout=MQTT_POLL_TIME)
             except (MMQTTException, OSError, ValueError, RuntimeError) as e:
                 print("MQTT loop error:", e)
                 io = None
@@ -1379,16 +1524,14 @@ def run_main():
             illumination_percent, lx, ly, lz, days_since_epoch, sun_lon, moon_lon = (
                 get_moon_geometry(current_time)
             )
-            if illumination_percent != last_reported_illumination:
-                print(
-                    f"Moon illumination: {illumination_percent:.1f}% "
-                    f"at {current_time.tm_year:04d}-{current_time.tm_mon:02d}-"
-                    f"{current_time.tm_mday:02d} {current_time.tm_hour:02d}:"
-                    f"{current_time.tm_min:02d} local "
-                    f"(UTC offset {utc_offset_hours:+.1f}h, days since epoch {days_since_epoch:.5f}, "
-                    f"Sun/Moon longitude {sun_lon:.2f}/{moon_lon:.2f})"
-                )
-                last_reported_illumination = illumination_percent
+            print(
+                f"Moon illumination: {illumination_percent:.1f}% "
+                f"at {current_time.tm_year:04d}-{current_time.tm_mon:02d}-"
+                f"{current_time.tm_mday:02d} {current_time.tm_hour:02d}:"
+                f"{current_time.tm_min:02d} local "
+                f"(UTC offset {utc_offset_hours:+.1f}h, days since epoch {days_since_epoch:.5f}, "
+                f"Sun/Moon longitude {sun_lon:.2f}/{moon_lon:.2f})"
+            )
 
             cached_days_until_full_moon = days_to_full_moon(
                 current_time, sun_lon, moon_lon
@@ -1404,6 +1547,12 @@ def run_main():
             last_rendered_clock_time = current_time
             last_rendered_minute = minute_key
             feed_overlay_dirty.clear()
+            hide_startup_ring()
+            if ready_firework_pending and io:
+                # One firework means the feeds are live and ready for use.
+                ready_firework_pending = False
+                print("Ready")
+                launch_fireworks(1)
         elif feed_overlay_dirty:
             requested_aclock_enabled = aio_feeds.get("aclock") == "ON"
             if requested_aclock_enabled == rendered_aclock_enabled:
