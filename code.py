@@ -13,6 +13,7 @@ import ssl
 import adafruit_requests
 import adafruit_ntp
 import rtc
+import bitmaptools
 import displayio
 from adafruit_matrixportal.matrix import Matrix
 from adafruit_io.adafruit_io import IO_MQTT
@@ -89,15 +90,16 @@ def apply_clock_color(brightness):
     ]
     palette[CLOCK_DIGIT_COLOR] = (r << 16) | (g << 8) | b
 
-def set_palette_brightness(brightness):
+def set_palette_brightness(brightness, moon_level=1.0):
+    moon_brightness = brightness * moon_level
     for i in range(1, MOON_MAX_INTENSITY + 1):
         norm = i / float(MOON_MAX_INTENSITY)
         gamma_val = math.pow(norm, GAMMA)
-        r = int(gamma_val * 255 * MAX_BRIGHTNESS * brightness)
-        g = int(gamma_val * 242 * MAX_BRIGHTNESS * brightness)
-        b = int(gamma_val * 224 * MAX_BRIGHTNESS * brightness)
+        r = int(gamma_val * 255 * MAX_BRIGHTNESS * moon_brightness)
+        g = int(gamma_val * 242 * MAX_BRIGHTNESS * moon_brightness)
+        b = int(gamma_val * 224 * MAX_BRIGHTNESS * moon_brightness)
 
-        if brightness > 0:
+        if moon_brightness > 0:
             if 0 < r < 2: r = 2
             if 0 < g < 2: g = 2
             if 0 < b < 2: b = 2
@@ -345,7 +347,7 @@ def on_message(client, feed_id, payload):
         elif feed_name == "explode":
             # A momentary button also sends a release value; ignore that.
             if payload.strip().upper() not in ("", "0", "OFF", "FALSE"):
-                launch_firework()
+                launch_fireworks()
         elif feed_name in AIO_FEEDS and previous_value != payload:
             mark_feed_overlay_dirty(feed_name)
             if feed_name == "aclock":
@@ -1011,8 +1013,11 @@ def render_scene(lx, ly, lz, t, days_until_full_moon):
 # ----------------------------------------------------------------------
 # Drawn on a transparent layer above the scene, so nothing needs redrawing.
 FIREWORK_LAUNCH_TIME = 1.5
-FIREWORK_TOTAL_TIME = 5.0
-FIREWORK_BACKGROUND = 0.15  # Scene brightness while the rocket flies
+FIREWORKS_PER_SHOW = 10
+FIREWORKS_AT_ONCE = 2
+FIREWORK_MIN_INTERVAL = 0.5  # Random seconds between launches; a launch also
+FIREWORK_MAX_INTERVAL = 4.0  # waits until fewer than FIREWORKS_AT_ONCE fly
+FIREWORK_MOON_LEVEL = 0.5  # Moon dimming during fireworks; 1.0 = no dimming
 FIREWORK_LEVELS = 15  # Shades per color; a pixel is ramp * 16 + shade
 FIREWORK_COLORS = (
     (255, 30, 20), (255, 90, 0), (255, 170, 20), (40, 255, 40),
@@ -1020,22 +1025,19 @@ FIREWORK_COLORS = (
 )
 last_firework_end = -10.0
 
-def build_firework_palette(colors, brightness):
-    fw_palette = displayio.Palette(16 * len(colors))
-    for ramp, color in enumerate(colors):
-        for level in range(1, FIREWORK_LEVELS + 1):
-            scale = math.pow(level / FIREWORK_LEVELS, GAMMA) * brightness
-            # The hottest shades glow towards white.
-            white = max(0, level - 12) / 6.0
-            r, g, b = [
-                int((c + (255 - c) * white) * scale * MAX_BRIGHTNESS)
-                for c in color
-            ]
-            fw_palette[ramp * 16 + level] = (r << 16) | (g << 8) | b
-    fw_palette.make_transparent(0)
-    return fw_palette
+def set_firework_ramp(fw_palette, ramp, color):
+    """Fill one color ramp, from nearly black to glowing hot."""
+    for level in range(1, FIREWORK_LEVELS + 1):
+        scale = math.pow(level / FIREWORK_LEVELS, GAMMA)
+        # The hottest shades glow towards white.
+        white = max(0, level - 12) / 6.0
+        r, g, b = [
+            int((c + (255 - c) * white) * scale * MAX_BRIGHTNESS)
+            for c in color
+        ]
+        fw_palette[ramp * 16 + level] = (r << 16) | (g << 8) | b
 
-def make_firework_sparks(style):
+def make_firework_sparks(style, first_ramp):
     """Return sparks as (vx, vy, lifetime, ramp, twinkles)."""
     sparks = []
     count = 28 if style == "ring" else 48
@@ -1043,7 +1045,7 @@ def make_firework_sparks(style):
     tilt = random.uniform(0.45, 1.0)
     spin = random.uniform(0.0, math.pi)
     for i in range(count):
-        ramp = 2
+        ramp = first_ramp
         if style == "ring":
             angle = 2.0 * math.pi * i / count
             rx = math.cos(angle)
@@ -1065,9 +1067,9 @@ def make_firework_sparks(style):
                 if i % 2:
                     vx *= 0.5
                     vy *= 0.5
-                    ramp = 3
+                    ramp = first_ramp + 1
             else:
-                ramp = 2 + i % 3
+                ramp = first_ramp + i % 3
         sparks.append((vx * speed, vy * speed, life, ramp, random.random() < 0.4))
     if style == "ring":
         # A small core in a second color.
@@ -1076,58 +1078,51 @@ def make_firework_sparks(style):
             core = speed * random.uniform(0.1, 0.4)
             sparks.append((
                 math.cos(angle) * core, math.sin(angle) * core,
-                random.uniform(1.6, 2.6), 3, True,
+                random.uniform(1.6, 2.6), first_ramp + 1, True,
             ))
     return sparks
 
-def animate_firework(layer):
-    levels = bytearray(32 * 32)  # Mirrors the layer; Bitmap reads are slower
+class Firework:
+    """One rocket and its burst. Slots keep the colors of each one apart."""
 
-    def plot(x, y, ramp, level):
-        x = int(x)
-        y = int(y)
-        if 0 <= x < 32 and 0 <= y < 32 and level > 0:
-            index = y * 32 + x
-            if level >= levels[index] & 15:
-                levels[index] = ramp * 16 + level
+    def __init__(self, slot, start, fw_palette):
+        self.slot = slot
+        self.start = start
+        self.style = random.choice(("peony", "double", "ring", "willow"))
+        self.end_x = 16.0 + random.uniform(-2.0, 2.0)
+        self.end_y = random.uniform(10.0, 13.5)
+        # Launch within 15 degrees of straight below the display center.
+        self.start_x = 16.0 + 16.0 * math.tan(
+            math.radians(random.uniform(-15.0, 15.0))
+        )
+        self.gravity = 5.0 if self.style == "willow" else 2.5
+        self.embers = []
 
-    end_x = 16.0 + random.uniform(-2.0, 2.0)
-    end_y = random.uniform(10.0, 13.5)
-    # Launch within 15 degrees of straight below the display center.
-    start_x = 16.0 + 16.0 * math.tan(math.radians(random.uniform(-15.0, 15.0)))
-    style = random.choice(("peony", "double", "ring", "willow"))
-    sparks = make_firework_sparks(style)
-    gravity = 5.0 if style == "willow" else 2.5
-    drag = 2.2
-    embers = []
-    fade_debt = 0.0
-    frames = 0
-    start = time.monotonic_ns()
-    previous = 0.0
+        first_ramp = 2 + slot * 3  # Ramps 0 and 1 are shared
+        first = random.randint(0, len(FIREWORK_COLORS) - 1)
+        step = random.randint(1, 3)
+        for i in range(3):
+            set_firework_ramp(
+                fw_palette, first_ramp + i,
+                FIREWORK_COLORS[(first + i * step) % len(FIREWORK_COLORS)],
+            )
+        self.sparks = make_firework_sparks(self.style, first_ramp)
+        self.end = start + FIREWORK_LAUNCH_TIME + max(
+            [spark[2] for spark in self.sparks]
+        )
 
-    while True:
-        t = (time.monotonic_ns() - start) / 1e9
-        if t >= FIREWORK_TOTAL_TIME:
-            break
-        dt = t - previous
-        previous = t
-
-        # Fade every lit pixel, which leaves glowing trails behind sparks.
-        fade_debt += dt * (22.0 if style == "willow" else 32.0)
-        fade = int(fade_debt)
-        fade_debt -= fade
-        if fade:
-            for index, value in enumerate(levels):
-                if value:
-                    levels[index] = value - fade if value & 15 > fade else 0
-
+    def draw(self, now, plot):
+        t = now - self.start
         if t < FIREWORK_LAUNCH_TIME:
             u = t / FIREWORK_LAUNCH_TIME
             rise = u * (2.0 - u)  # Slows down towards the top
-            x = start_x + (end_x - start_x) * rise + 0.3 * math.sin(t * 17.0)
-            y = 32.0 + (end_y - 32.0) * rise
+            x = (
+                self.start_x + (self.end_x - self.start_x) * rise +
+                0.3 * math.sin(t * 17.0)
+            )
+            y = 32.0 + (self.end_y - 32.0) * rise
             for _ in range(2):
-                embers.append((
+                self.embers.append((
                     x, y + 1.0, random.uniform(-3.5, 3.5),
                     random.uniform(5.0, 13.0), t, random.uniform(0.15, 0.45),
                 ))
@@ -1135,14 +1130,16 @@ def animate_firework(layer):
             plot(x, y, 1, 15)
         else:
             burst = t - FIREWORK_LAUNCH_TIME
+            end_x = self.end_x
+            end_y = self.end_y
             if burst < 0.12:
                 for dy in range(-3, 4):
                     for dx in range(-3, 4):
                         if dx * dx + dy * dy <= 10:
                             plot(end_x + dx, end_y + dy, 1, 15)
-            travel = (1.0 - math.exp(-drag * burst)) / drag
-            fall = 0.5 * gravity * burst * burst
-            for vx, vy, life, ramp, twinkles in sparks:
+            travel = (1.0 - math.exp(-2.2 * burst)) / 2.2  # Air drag
+            fall = 0.5 * self.gravity * burst * burst
+            for vx, vy, life, ramp, twinkles in self.sparks:
                 if burst >= life:
                     continue
                 age = burst / life
@@ -1155,58 +1152,109 @@ def animate_firework(layer):
                         level = 15
                 plot(end_x + vx * travel, end_y + vy * travel + fall, ramp, level)
 
-        if embers:
+        if self.embers:
             alive = []
-            for ember in embers:
+            for ember in self.embers:
                 x, y, vx, vy, born, life = ember
                 age = t - born
                 if age < life:
                     plot(x + vx * age, y + vy * age, 0,
                          int(random.uniform(5.0, 13.0) * (1.0 - age / life)) + 1)
                     alive.append(ember)
-            embers = alive
+            self.embers = alive
 
-        index = 0
-        for y in range(32):
-            for x in range(32):
-                rx, ry = y, 31 - x  # Same mapping as rotate_coords_ccw()
-                value = levels[index]
-                if layer[rx, ry] != value:
-                    layer[rx, ry] = value
-                index += 1
+def animate_fireworks(layer, fw_palette):
+    levels = bytearray(32 * 32)  # Same pixel order as the layer
+
+    def plot(x, y, ramp, level):
+        x = int(x)
+        y = int(y)
+        if 0 <= x < 32 and 0 <= y < 32 and level > 0:
+            index = (31 - x) * 32 + y  # Same mapping as rotate_coords_ccw()
+            if level >= levels[index] & 15:
+                levels[index] = ramp * 16 + level
+
+    active = []
+    launched = 0
+    next_launch = 0.0
+    fade_debt = 0.0
+    frames = 0
+    start = time.monotonic_ns()
+    previous = 0.0
+
+    while True:
+        now = (time.monotonic_ns() - start) / 1e9
+        dt = now - previous
+        previous = now
+
+        active = [firework for firework in active if now < firework.end]
+        if launched >= FIREWORKS_PER_SHOW:
+            if not active:
+                break
+        elif now >= next_launch and len(active) < FIREWORKS_AT_ONCE:
+            used = [firework.slot for firework in active]
+            slot = 0
+            while slot in used:
+                slot += 1
+            firework = Firework(slot, now, fw_palette)
+            active.append(firework)
+            launched += 1
+            next_launch = now + random.uniform(
+                FIREWORK_MIN_INTERVAL, FIREWORK_MAX_INTERVAL
+            )
+            print(
+                f"Firework {launched}: {firework.style} "
+                f"at {now:.1f}s, {len(active)} flying"
+            )
+
+        # Fade every lit pixel, which leaves glowing trails behind sparks.
+        slow = any([firework.style == "willow" for firework in active])
+        fade_debt += dt * (22.0 if slow else 32.0)
+        fade = int(fade_debt)
+        fade_debt -= fade
+        if fade:
+            for index, value in enumerate(levels):
+                if value:
+                    levels[index] = value - fade if value & 15 > fade else 0
+
+        for firework in active:
+            firework.draw(now, plot)
+
+        bitmaptools.arrayblit(layer, levels)
         display.refresh()
         frames += 1
 
-    print(f"Firework: {style}, {frames / FIREWORK_TOTAL_TIME:.0f} fps")
+    print(f"Fireworks done: {now:.0f}s, {frames / now:.0f} fps")
 
-def launch_firework():
-    """Play one firework; blocks for FIREWORK_TOTAL_TIME seconds."""
+def launch_fireworks():
+    """Play one show; blocks until the last firework has burned out.
+
+    Fireworks always use full brightness. Only the moon dims behind them.
+    """
     global last_firework_end
 
-    # Skip presses that queued up while the previous rocket was flying.
-    if time.monotonic() - last_firework_end < 0.5 or current_brightness <= 0:
+    # Skip presses that queued up during the previous show.
+    if time.monotonic() - last_firework_end < 0.5:
         return
 
     brightness = current_brightness / 100.0
     layer_added = False
     try:
         gc.collect()
-        first = random.randint(0, len(FIREWORK_COLORS) - 1)
-        step = random.randint(1, 3)
-        colors = [(255, 130, 25), (255, 235, 200)]  # Embers, white sparkle
-        for i in range(3):
-            colors.append(FIREWORK_COLORS[(first + i * step) % len(FIREWORK_COLORS)])
-        layer = displayio.Bitmap(32, 32, 16 * len(colors))
-        firework_grid = displayio.TileGrid(
-            layer, pixel_shader=build_firework_palette(colors, brightness)
-        )
+        ramps = 2 + 3 * FIREWORKS_AT_ONCE
+        fw_palette = displayio.Palette(16 * ramps)
+        fw_palette.make_transparent(0)
+        set_firework_ramp(fw_palette, 0, (255, 130, 25))  # Embers
+        set_firework_ramp(fw_palette, 1, (255, 235, 200))  # White sparkle
+        layer = displayio.Bitmap(32, 32, 16 * ramps)
+        firework_grid = displayio.TileGrid(layer, pixel_shader=fw_palette)
         display.auto_refresh = False
-        set_palette_brightness(brightness * FIREWORK_BACKGROUND)
+        set_palette_brightness(brightness, FIREWORK_MOON_LEVEL)
         group.append(firework_grid)
         layer_added = True
-        animate_firework(layer)
+        animate_fireworks(layer, fw_palette)
     except Exception as e:
-        print("Firework failed:", e)
+        print("Fireworks failed:", e)
         sys.print_exception(e)
     finally:
         if layer_added:

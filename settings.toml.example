@@ -1,0 +1,23 @@
+# Copy this file to the CIRCUITPY drive as settings.toml and fill in your values.
+# Never commit your real settings.toml: it contains passwords and keys.
+# Keep the quotes, also around numbers: CircuitPython can't read decimals here.
+
+# WiFi (2.4 GHz)
+CIRCUITPY_WIFI_SSID = "your-wifi-name"
+CIRCUITPY_WIFI_PASSWORD = "your-wifi-password"
+
+# Adafruit IO: your username and key, from the key icon on io.adafruit.com
+AIO_USERNAME = "your-adafruit-io-username"
+AIO_KEY = "your-adafruit-io-key"
+
+# Your location in decimal degrees. North and east are positive.
+# Used for the tilt of the moon, the temperature, sunrise and sunset.
+LOCATION_LATITUDE = "55.60"
+LOCATION_LONGITUDE = "13.00"
+
+# Hours from UTC in winter (standard time), for example "1" for Sweden.
+UTC_STANDARD_OFFSET_HOURS = "1"
+
+# Names starting with "Europe/" switch to EU summer time automatically.
+# Any other name stays on the standard offset above all year.
+TIMEZONE = "Europe/Stockholm"
