@@ -69,6 +69,10 @@ The ring disappears when the moon is drawn. A single firework then means that Ad
 | `explode` | Momentary button | `1` pressed, `0` released | Starts a fireworks show |
 | `clear` | Momentary button | `1` pressed, `0` released | Turns off `temp`, `fullmoon`, `sun` and `showall`, on the matrix and on the dashboard |
 
+An example dashboard, as it looks on a phone-sized screen:
+
+<img src="images/dashboard.png" width="220" alt="Adafruit IO dashboard with toggles for temperature, days to full moon, sunrise and sunset, show all and analog clock, buttons for clearing data and fireworks, a brightness slider and a clock color picker">
+
 ## Good to know
 
 - Use the names `WIFI_SSID` and `WIFI_PASSWORD` in `settings.toml`. The CircuitPython names `CIRCUITPY_WIFI_SSID` and `CIRCUITPY_WIFI_PASSWORD` also work, but then the board connects before the program starts and the display stays dark for about 10 seconds.
