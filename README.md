@@ -11,8 +11,10 @@ A 32x32 LED moon that shows tonight's real moon phase, tilted the way it looks f
 - **Extra info:** temperature, days until the next full moon, and sunrise and sunset times.
 - **Brightness:** set it from the dashboard or with the UP and DOWN buttons on the board (20% per press). A button press briefly shows the new value on the matrix and sends it to the dashboard.
 - **Fireworks:** a dashboard button starts a show of 10 rockets, launched at random intervals with at most four in the air. Each one bursts in one of four random styles and three of 14 colors, at full brightness over a dimmed moon. Extra info and analog hands are hidden during the show and come back afterwards.
+- **Hourly show:** a bigger show of 24 rockets at every whole hour, day and night, also without a connection to Adafruit IO.
 - **Startup indicator:** a ring shows progress until the moon appears, then a single firework means the dashboard is connected and ready.
 - **Automatic restart:** a watchdog restarts the board if the program hangs for 90 seconds, and a crash restarts it after 10 seconds.
+- **Crash log:** each crash or hang is sent to an Adafruit IO feed with the time and the reason. Nothing else is logged there.
 - **Automatic time:** synced over the internet every hour, with EU summer time handled for you.
 
 ## What you need
@@ -43,7 +45,7 @@ About three seconds after power-on or reset, a ring with five segments appears. 
 | 1 | Connects to WiFi and sets the clock. Usually the longest stage, about 7 seconds. | Check the WiFi name and password. It retries every minute. |
 | 2 | Connects to Adafruit IO and subscribes to the feeds | Check your Adafruit IO username and key. It retries every minute. |
 | 3 | Fetches temperature, sunrise and sunset | It tries again after 30 minutes. |
-| 4 | Reads the current value of each feed | Check that every feed below exists and has a value. |
+| 4 | Reads the current value of each feed | Check that every feed below, except the buttons and `logfeed`, exists and has a value. |
 | 5 | Calculates and draws the moon | |
 
 | Color | Meaning |
@@ -68,17 +70,32 @@ The ring disappears when the moon is drawn. A single firework then means that Ad
 | `color` | Color picker | `#RRGGBB` | Sets the color of the clock digits; black hides them |
 | `explode` | Momentary button | `1` pressed, `0` released | Starts a fireworks show |
 | `clear` | Momentary button | `1` pressed, `0` released | Turns off `temp`, `fullmoon`, `sun` and `showall`, on the matrix and on the dashboard |
+| `logfeed` | Stream | Text, sent by the board | Lists crashes and hangs; see below |
 
 An example dashboard, as it looks on a phone-sized screen:
 
 <img src="images/dashboard.png" width="220" alt="Adafruit IO dashboard with toggles for temperature, days to full moon, sunrise and sunset, show all and analog clock, buttons for clearing data and fireworks, a brightness slider and a clock color picker">
 
+## Crash log
+
+The board sends one line to `logfeed` for each crash or hang, for example:
+
+```
+2026-12-28 15:25 Crash: ValueError: invalid number (line 1657, during main loop)
+2026-12-28 15:26 Hang during: weather
+```
+
+- A crash shows the error, the line in `code.py` and what the program was doing.
+- A hang shows only what the program was doing. The time is when the board restarted, about 90 seconds after it froze.
+- The report is stored on the board, even without power, until it can be sent. Only the latest one is kept.
+- Normal starts, resets, file changes and lost connections are not logged. Power cuts and errors that stop the program before it gets going, such as a typing mistake in `code.py`, can't be logged.
+
 ## Good to know
 
 - Use the names `WIFI_SSID` and `WIFI_PASSWORD` in `settings.toml`. The CircuitPython names `CIRCUITPY_WIFI_SSID` and `CIRCUITPY_WIFI_PASSWORD` also work, but then the board connects before the program starts and the display stays dark for about 10 seconds.
 - Only EU summer time is automatic. Elsewhere, change `UTC_STANDARD_OFFSET_HOURS` when the clocks change.
-- A fireworks show lasts about 30 seconds. The clock, brightness buttons and dashboard changes wait until it ends, and extra presses are ignored.
-- To change the show, edit the `FIREWORK` settings in `code.py`, such as `FIREWORKS_PER_SHOW` and `FIREWORKS_AT_ONCE`.
+- A fireworks show lasts about 30 seconds, and so does the hourly one, where the rockets are launched closer together. The clock, brightness buttons and dashboard changes wait until it ends, and extra presses are ignored.
+- To change the show, edit the `FIREWORK` settings in `code.py`, such as `FIREWORKS_PER_SHOW` and `FIREWORKS_AT_ONCE`. `HOURLY_FIREWORKS` sets the size of the hourly show; 0 turns it off.
 - After a hang, the serial console says "Restarted by the watchdog after a hang". After a crash, it shows the error before the restart. Pressing Ctrl-C stops the program without a restart.
 - Temperature, sunrise and sunset come from [Open-Meteo](https://open-meteo.com), which receives the coordinates in your settings. They update every 30 minutes and need no API key.
 - The connection to Adafruit IO uses MQTT on port 1883, which is not encrypted, so your Adafruit IO key is sent in plain text. Use a network you trust.

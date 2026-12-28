@@ -6,6 +6,7 @@ import gc
 import supervisor
 import traceback
 import board
+import alarm
 import keypad
 import microcontroller
 import wifi
@@ -45,6 +46,85 @@ def start_watchdog():
 def feed_watchdog():
     if microcontroller.watchdog.mode is not None:
         microcontroller.watchdog.feed()
+
+# ----------------------------------------------------------------------
+# Crash Log
+# ----------------------------------------------------------------------
+# Only crashes and hangs are logged. The report is kept in nvm, which survives
+# restarts and power loss, until it can be sent to Adafruit IO.
+CRASH_LOG_FEED = "logfeed"
+CRASH_LOG_MARK = 0xC7
+CRASH_LOG_SIZE = 250
+waiting_crash_report = None
+
+# What the program is doing right now, to explain a hang. This memory survives
+# a restart but not power loss, and does not wear out like nvm.
+ACTIVITIES = (
+    "unknown", "main loop", "WiFi", "time sync", "Adafruit IO connection",
+    "Adafruit IO messages", "weather", "moon drawing", "fireworks",
+)
+
+def set_activity(name):
+    """Note the current activity and return the previous one."""
+    previous = alarm.sleep_memory[0]
+    alarm.sleep_memory[0] = ACTIVITIES.index(name)
+    return ACTIVITIES[previous] if previous < len(ACTIVITIES) else "unknown"
+
+def during(name):
+    """Decorator: note an activity while a function runs."""
+    def wrap(function):
+        def noted(*args, **kwargs):
+            previous = set_activity(name)
+            result = function(*args, **kwargs)
+            # Skipped after an error, so a crash report keeps the activity.
+            set_activity(previous)
+            return result
+        return noted
+    return wrap
+
+def save_crash_report(text):
+    now = rtc.RTC().datetime
+    if now.tm_year >= 2025:  # The clock is not set before the first sync
+        text = (
+            f"{now.tm_year:04d}-{now.tm_mon:02d}-{now.tm_mday:02d} "
+            f"{now.tm_hour:02d}:{now.tm_min:02d} {text}"
+        )
+    data = text.encode()[:CRASH_LOG_SIZE]
+    microcontroller.nvm[0:2 + len(data)] = bytes((CRASH_LOG_MARK, len(data))) + data
+
+def read_crash_report():
+    mark, length = microcontroller.nvm[0:2]
+    if mark != CRASH_LOG_MARK:
+        return None
+    try:
+        return bytes(microcontroller.nvm[2:2 + length]).decode()
+    except UnicodeError:
+        return "Crash (unreadable report)"
+
+def crash_line_number(error):
+    """Return the innermost code.py line of an error, or None."""
+    line_number = None
+    # The words around the number depend on the CircuitPython language.
+    for line in "".join(traceback.format_exception(error)).split("\n"):
+        if '"code.py"' in line:
+            digits = ""
+            for char in line.split('"code.py"', 1)[1]:
+                if char.isdigit():
+                    digits += char
+                elif digits:
+                    break
+            line_number = digits or line_number
+    return line_number
+
+def send_crash_report():
+    """Send a waiting report to Adafruit IO, then forget it."""
+    global waiting_crash_report
+    if waiting_crash_report is None:
+        return
+    io.publish(f"{AIO_GROUP}.{CRASH_LOG_FEED}", waiting_crash_report)
+    microcontroller.nvm[0] = 0
+    print("Crash report sent:", waiting_crash_report)
+    waiting_crash_report = None
 
 # Location Configuration
 LOCATION_LATITUDE = float(os.getenv("LOCATION_LATITUDE", "55.60"))
@@ -202,6 +282,7 @@ def european_dst_active(standard_time, timezone):
     )
     return after_dst_start and before_dst_end
 
+@during("WiFi")
 def connect_wifi(attempts=1):
     """Connect to WiFi unless already connected; return True when online."""
     if wifi.radio.connected:
@@ -226,6 +307,7 @@ def connect_wifi(attempts=1):
             print(f"WiFi attempt {attempt} failed:", e)
     return False
 
+@during("time sync")
 def sync_local_time():
     global utc_offset_hours
 
@@ -399,7 +481,9 @@ def on_message(client, feed_id, payload):
             # A momentary button also sends a release value; ignore that.
             if payload.strip().upper() not in ("", "0", "OFF", "FALSE"):
                 if feed_name == "explode":
-                    launch_fireworks()
+                    # Skip presses that queued up during the previous show.
+                    if time.monotonic() - last_firework_end >= 0.5:
+                        launch_fireworks()
                 else:
                     clear_data_feeds()
         elif feed_name in AIO_FEEDS and previous_value != payload:
@@ -410,6 +494,7 @@ def on_message(client, feed_id, payload):
                 else:
                     clear_analog_clock()
 
+@during("Adafruit IO connection")
 def connect_mqtt():
     """Connect to Adafruit IO MQTT broker and subscribe to feeds."""
     global io
@@ -486,6 +571,7 @@ current_weather = {
     "sunset": None,
 }
 
+@during("weather")
 def fetch_weather():
     """Fetch current weather and sunrise/sunset from Open-Meteo API."""
     global current_weather
@@ -1080,6 +1166,7 @@ def reveal_overlays():
     else:
         render_feed_overlays(cached_days_until_full_moon)
 
+@during("moon drawing")
 def render_scene(lx, ly, lz, t, days_until_full_moon):
     if lz < 0:
         horizontal_length = math.sqrt(lx * lx + ly * ly)
@@ -1157,6 +1244,9 @@ FIREWORKS_PER_SHOW = 10
 FIREWORKS_AT_ONCE = 4  # At most 4; the shade table has no room for more
 FIREWORK_MIN_INTERVAL = 0.5  # Random seconds between launches; a launch also
 FIREWORK_MAX_INTERVAL = 4.0  # waits until fewer than FIREWORKS_AT_ONCE fly
+HOURLY_FIREWORKS = 24  # Bigger show at every whole hour; 0 = no hourly show
+HOURLY_MIN_INTERVAL = 0.2
+HOURLY_MAX_INTERVAL = 1.2
 FIREWORK_MOON_LEVEL = 0.3  # Moon dimming during fireworks; 1.0 = no dimming
 FIREWORK_LEVELS = 15  # Shades per color; a pixel is ramp * 16 + shade
 FIREWORK_COLORS = (
@@ -1334,7 +1424,7 @@ class Firework:
                     alive.append(ember)
             self.embers = alive
 
-def animate_fireworks(layer, shades, count):
+def animate_fireworks(layer, shades, count, min_interval, max_interval):
     levels = bytearray(32 * 32)  # Same pixel order as the layer
     colors = array.array("H", [0] * (32 * 32))  # 0 is transparent
     # The scene stands still during a show, so read it once.
@@ -1375,9 +1465,7 @@ def animate_fireworks(layer, shades, count):
             firework = Firework(slot, now, shades)
             active.append(firework)
             launched += 1
-            next_launch = now + random.uniform(
-                FIREWORK_MIN_INTERVAL, FIREWORK_MAX_INTERVAL
-            )
+            next_launch = now + random.uniform(min_interval, max_interval)
             print(
                 f"Firework {launched}: {firework.style} "
                 f"at {now:.1f}s, {len(active)} flying"
@@ -1409,17 +1497,18 @@ def animate_fireworks(layer, shades, count):
 
     print(f"Fireworks done: {now:.0f}s, {frames / now:.0f} fps")
 
-def launch_fireworks(count=FIREWORKS_PER_SHOW):
+@during("fireworks")
+def launch_fireworks(
+    count=FIREWORKS_PER_SHOW,
+    min_interval=FIREWORK_MIN_INTERVAL,
+    max_interval=FIREWORK_MAX_INTERVAL,
+):
     """Play one show; blocks until the last firework has burned out.
 
     Fireworks always use full brightness over a dimmed moon. Feed text and
     analog hands are hidden meanwhile.
     """
     global last_firework_end
-
-    # Skip presses that queued up during the previous show.
-    if time.monotonic() - last_firework_end < 0.5:
-        return
 
     hide_brightness_readout()
     reveal_afterwards = overlays_visible  # Still hidden during startup
@@ -1441,7 +1530,7 @@ def launch_fireworks(count=FIREWORKS_PER_SHOW):
         set_palette_brightness(brightness, FIREWORK_MOON_LEVEL)
         group.append(firework_grid)
         layer_added = True
-        animate_fireworks(layer, shades, count)
+        animate_fireworks(layer, shades, count, min_interval, max_interval)
     except Exception as e:
         print("Fireworks failed:", e)
         traceback.print_exception(e)
@@ -1512,6 +1601,7 @@ def hide_startup_ring():
         group.remove(startup_grid)
         startup_grid = None
 
+@during("Adafruit IO messages")
 def read_initial_feeds():
     """Wait briefly until every feed has sent its current value."""
     global io
@@ -1536,13 +1626,18 @@ TEST_DAYS_OFFSET = 0
 
 def run_main():
     global io, rendered_aclock_enabled, cached_days_until_full_moon
-    global last_rendered_clock_time
+    global last_rendered_clock_time, waiting_crash_report
 
     if (
         supervisor.runtime.run_reason == supervisor.RunReason.STARTUP and
         microcontroller.cpu.reset_reason == microcontroller.ResetReason.WATCHDOG
     ):
         print("Restarted by the watchdog after a hang")
+        save_crash_report(f"Hang during: {set_activity('main loop')}")
+    set_activity("main loop")
+    # Read nvm only once: it is flash memory, and reading it all the time in
+    # the main loop can disturb the matrix.
+    waiting_crash_report = read_crash_report()
     start_watchdog()
     show_startup_ring()
     print("Initializing System...")
@@ -1567,6 +1662,7 @@ def run_main():
     last_weather_fetch = time.monotonic()
     weather_fetch_interval = 1800  # Fetch weather every 30 minutes
     last_rendered_minute = None
+    last_show_hour = None
     while True:
         feed_watchdog()
         handle_brightness_buttons()
@@ -1591,12 +1687,15 @@ def run_main():
         elif io:
             # Keep MQTT connection alive and process incoming messages
             try:
+                set_activity("Adafruit IO messages")
                 if brightness_publish_pending:
                     publish_brightness()
+                send_crash_report()
                 io.loop(timeout=MQTT_POLL_TIME)
             except (MMQTTException, OSError, ValueError, RuntimeError) as e:
                 print("MQTT loop error:", e)
                 io = None
+            set_activity("main loop")
 
         if io is None and now - last_mqtt_connect_attempt >= mqtt_retry_interval:
             print("Retrying Adafruit IO MQTT connection...")
@@ -1661,9 +1760,25 @@ def run_main():
             launch_fireworks(1)
             reveal_overlays()
 
+        # The hour the program starts in gets no show of its own. A clock
+        # correction in the middle of an hour does not start one either.
+        if last_show_hour is None:
+            last_show_hour = current_time.tm_hour
+        elif current_time.tm_hour != last_show_hour and current_time.tm_min < 2:
+            last_show_hour = current_time.tm_hour
+            if HOURLY_FIREWORKS:
+                print("Hourly fireworks")
+                launch_fireworks(
+                    HOURLY_FIREWORKS, HOURLY_MIN_INTERVAL, HOURLY_MAX_INTERVAL
+                )
+
 def restart_after_crash(error):
     print("Program crashed:", repr(error))
     traceback.print_exception(error)
+    save_crash_report(
+        f"Crash: {type(error).__name__}: {error} "
+        f"(line {crash_line_number(error)}, during {set_activity('main loop')})"
+    )
     gc.collect()
     print("Free heap:", gc.mem_free(), "bytes")
     print(f"Restarting in {CRASH_RESTART_DELAY} seconds")
