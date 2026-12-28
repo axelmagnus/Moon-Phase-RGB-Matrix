@@ -3,6 +3,8 @@ import time
 import math
 import gc
 import sys
+import board
+import keypad
 import microcontroller
 import wifi
 import socketpool
@@ -19,7 +21,7 @@ from adafruit_minimqtt.adafruit_minimqtt import MQTT, MMQTTException
 AIO_USERNAME = os.getenv("AIO_USERNAME")
 AIO_KEY = os.getenv("AIO_KEY")
 AIO_GROUP = "moonphase"
-AIO_FEEDS = ["temp", "fullmoon", "aclock", "sun", "showall"]
+AIO_FEEDS = ["temp", "fullmoon", "aclock", "sun", "showall", "brightness"]
 
 # Location Configuration
 LOCATION_LATITUDE = float(os.getenv("LOCATION_LATITUDE", "55.60"))
@@ -29,6 +31,8 @@ LOCATION_NAME = os.getenv("LOCATION_NAME", "Malmö, Sweden")
 # Display & Brightness Setup
 MAX_BRIGHTNESS = 1 
 GAMMA = 2.2
+BRIGHTNESS_STEP = 20  # Percent per UP/DOWN button press
+BRIGHTNESS_PUBLISH_DELAY = 2.0  # Seconds after the last press
 MOON_MAX_INTENSITY = 221
 MINUTE_HAND_SHADE_MIN = 222
 MINUTE_HAND_SHADE_MAX = 236
@@ -63,6 +67,7 @@ displayio.release_displays()
 
 matrix = Matrix(width=32, height=32, bit_depth=6)
 display = matrix.display
+display.brightness = 1.0
 
 bitmap = displayio.Bitmap(32, 32, 256)
 moon_frame = bytearray(32 * 32)
@@ -71,47 +76,48 @@ palette = displayio.Palette(256)
 # Index 0: Deep Space Background
 palette[0] = 0x000000  
 
-# Indices 1..221: Warm Gamma-Corrected Moon Light
-for i in range(1, MOON_MAX_INTENSITY + 1):
-    norm = i / float(MOON_MAX_INTENSITY)
-    gamma_val = math.pow(norm, GAMMA)
+def set_palette_brightness(brightness):
+    for i in range(1, MOON_MAX_INTENSITY + 1):
+        norm = i / float(MOON_MAX_INTENSITY)
+        gamma_val = math.pow(norm, GAMMA)
+        r = int(gamma_val * 255 * MAX_BRIGHTNESS * brightness)
+        g = int(gamma_val * 242 * MAX_BRIGHTNESS * brightness)
+        b = int(gamma_val * 224 * MAX_BRIGHTNESS * brightness)
 
-    r = int(gamma_val * 255 * MAX_BRIGHTNESS)
-    g = int(gamma_val * 242 * MAX_BRIGHTNESS)
-    b = int(gamma_val * 224 * MAX_BRIGHTNESS)
+        if brightness > 0:
+            if 0 < r < 2: r = 2
+            if 0 < g < 2: g = 2
+            if 0 < b < 2: b = 2
+        palette[i] = (r << 16) | (g << 8) | b
 
-    # Prevent color truncation near dim crescent edges
-    if r > 0 and r < 2: r = 2
-    if g > 0 and g < 2: g = 2
-    if b > 0 and b < 2: b = 2
+    for i in range(MINUTE_HAND_SHADE_MIN, MINUTE_HAND_SHADE_MAX + 1):
+        norm = (i - MINUTE_HAND_SHADE_MIN + 1) / float(
+            MINUTE_HAND_SHADE_MAX - MINUTE_HAND_SHADE_MIN + 1
+        )
+        gamma_val = math.pow(norm, GAMMA)
+        red = int(gamma_val * 255 * MAX_BRIGHTNESS * brightness)
+        if brightness > 0:
+            red = max(2, red)
+        palette[i] = red << 16
+    palette[MINUTE_HAND_CORE] = int(255 * MAX_BRIGHTNESS * brightness) << 16
 
-    palette[i] = (r << 16) | (g << 8) | b
+    for i in range(HOUR_HAND_SHADE_MIN, HOUR_HAND_SHADE_MAX + 1):
+        norm = (i - HOUR_HAND_SHADE_MIN + 1) / float(
+            HOUR_HAND_SHADE_MAX - HOUR_HAND_SHADE_MIN + 1
+        )
+        gamma_val = math.pow(norm, GAMMA)
+        cyan = int(gamma_val * 255 * MAX_BRIGHTNESS * brightness)
+        if brightness > 0:
+            cyan = max(2, cyan)
+        palette[i] = (cyan << 8) | cyan
+    palette[HOUR_HAND_CORE] = (
+        int(255 * MAX_BRIGHTNESS * brightness) << 8
+    ) | int(255 * MAX_BRIGHTNESS * brightness)
 
-# Indices 222..237: Red minute hand and antialiased edge shades
-for i in range(MINUTE_HAND_SHADE_MIN, MINUTE_HAND_SHADE_MAX + 1):
-    norm = (i - MINUTE_HAND_SHADE_MIN + 1) / float(
-        MINUTE_HAND_SHADE_MAX - MINUTE_HAND_SHADE_MIN + 1
-    )
-    gamma_val = math.pow(norm, GAMMA)
-    red = max(2, int(gamma_val * 255 * MAX_BRIGHTNESS))
-    palette[i] = red << 16
-palette[MINUTE_HAND_CORE] = 0xFF0000
+    palette[254] = int(255 * MAX_BRIGHTNESS * brightness) << 16
+    palette[255] = int(100 * MAX_BRIGHTNESS * brightness) << 8
 
-# Indices 238..253: Cyan hour hand and antialiased edge shades
-for i in range(HOUR_HAND_SHADE_MIN, HOUR_HAND_SHADE_MAX + 1):
-    norm = (i - HOUR_HAND_SHADE_MIN + 1) / float(
-        HOUR_HAND_SHADE_MAX - HOUR_HAND_SHADE_MIN + 1
-    )
-    gamma_val = math.pow(norm, GAMMA)
-    cyan = max(2, int(gamma_val * 255 * MAX_BRIGHTNESS))
-    palette[i] = (cyan << 8) | cyan
-palette[HOUR_HAND_CORE] = 0x00FFFF
-
-# Index 255: Dark green sunrise and sunset text
-palette[255] = 0x006400
-
-# Index 254: Bright Red for display data
-palette[254] = 0xFF0000
+set_palette_brightness(1.0)
 
 group = displayio.Group()
 tile_grid = displayio.TileGrid(bitmap, pixel_shader=palette)
@@ -215,9 +221,77 @@ rendered_aclock_enabled = False
 cached_days_until_full_moon = 0.0
 last_rendered_clock_time = None
 
+# Onboard buttons are active low; keypad queues presses in the background.
+buttons = keypad.Keys(
+    (board.BUTTON_UP, board.BUTTON_DOWN),
+    value_when_pressed=False,
+    pull=True,
+)
+current_brightness = 100.0
+brightness_publish_pending = False
+last_brightness_press = 0.0
+
 def mark_feed_overlay_dirty(feed_name):
     if feed_name not in feed_overlay_dirty:
         feed_overlay_dirty.append(feed_name)
+
+def set_display_brightness(payload):
+    global current_brightness
+
+    try:
+        brightness_percent = float(payload)
+    except (TypeError, ValueError, OverflowError):
+        print(
+            "Invalid brightness feed value:", payload,
+            "| expected a number from 0 to 100"
+        )
+        return False
+
+    if (
+        brightness_percent != brightness_percent or
+        brightness_percent < 0.0 or
+        brightness_percent > 100.0
+    ):
+        print(
+            "Invalid brightness feed value:", payload,
+            "| expected a number from 0 to 100"
+        )
+        return False
+
+    set_palette_brightness(brightness_percent / 100.0)
+    current_brightness = brightness_percent
+    print(f"Display brightness: {brightness_percent:g}%")
+    return True
+
+def handle_brightness_buttons():
+    """Apply queued UP/DOWN presses to the display brightness."""
+    global brightness_publish_pending, last_brightness_press
+
+    brightness = current_brightness
+    pressed = False
+    while True:
+        event = buttons.events.get()
+        if event is None:
+            break
+        if event.pressed:
+            step = BRIGHTNESS_STEP if event.key_number == 0 else -BRIGHTNESS_STEP
+            brightness = max(0.0, min(100.0, brightness + step))
+            pressed = True
+
+    if pressed:
+        last_brightness_press = time.monotonic()
+        if brightness != current_brightness:
+            set_display_brightness(brightness)
+            brightness_publish_pending = True
+
+def publish_brightness():
+    """Send the button-selected brightness to its Adafruit IO feed."""
+    global brightness_publish_pending
+
+    payload = f"{current_brightness:g}"
+    io.publish(f"{AIO_GROUP}.brightness", payload)
+    aio_feeds["brightness"] = payload
+    brightness_publish_pending = False
 
 def on_message(client, feed_id, payload):
     """Callback when a feed message arrives."""
@@ -225,11 +299,16 @@ def on_message(client, feed_id, payload):
     # feed_id is like "moonphase.temp", extract the feed name
     if "." in feed_id:
         feed_name = feed_id.rsplit(".", 1)[1]
+        if feed_name == "brightness" and brightness_publish_pending:
+            # A newer button setting is waiting to replace this value.
+            return
         previous_value = aio_feeds.get(feed_name)
         aio_feeds[feed_name] = payload
         print(f"AIO {feed_id}: {payload}")
 
-        if feed_name in AIO_FEEDS and previous_value != payload:
+        if feed_name == "brightness" and previous_value != payload:
+            set_display_brightness(payload)
+        elif feed_name in AIO_FEEDS and previous_value != payload:
             mark_feed_overlay_dirty(feed_name)
             if feed_name == "aclock":
                 if payload == "ON":
@@ -923,6 +1002,7 @@ def run_main():
     last_reported_illumination = None
     last_rendered_minute = None
     while True:
+        handle_brightness_buttons()
         now = time.monotonic()
         if now - last_sync > sync_interval:
             if sync_local_time():
@@ -934,9 +1014,15 @@ def run_main():
                 mark_feed_overlay_dirty("sun")
             last_weather_fetch = now
 
-        # Keep MQTT connection alive and process incoming messages
-        if io:
+        # io.loop() blocks for about a second, so pause it while the buttons
+        # are in use to keep repeated presses responsive.
+        if now - last_brightness_press < BRIGHTNESS_PUBLISH_DELAY:
+            time.sleep(0.02)
+        elif io:
+            # Keep MQTT connection alive and process incoming messages
             try:
+                if brightness_publish_pending:
+                    publish_brightness()
                 io.loop()
             except (MMQTTException, OSError, ValueError, RuntimeError) as e:
                 print("MQTT loop error:", e)
