@@ -13,6 +13,7 @@ import ssl
 import adafruit_requests
 import adafruit_ntp
 import rtc
+import array
 import bitmaptools
 import displayio
 from adafruit_matrixportal.matrix import Matrix
@@ -1017,7 +1018,7 @@ FIREWORKS_PER_SHOW = 10
 FIREWORKS_AT_ONCE = 2
 FIREWORK_MIN_INTERVAL = 0.5  # Random seconds between launches; a launch also
 FIREWORK_MAX_INTERVAL = 4.0  # waits until fewer than FIREWORKS_AT_ONCE fly
-FIREWORK_MOON_LEVEL = 0.5  # Moon dimming during fireworks; 1.0 = no dimming
+FIREWORK_MOON_LEVEL = 0.3  # Moon dimming during fireworks; 1.0 = no dimming
 FIREWORK_LEVELS = 15  # Shades per color; a pixel is ramp * 16 + shade
 FIREWORK_COLORS = (
     (255, 30, 20), (255, 90, 0), (255, 170, 20), (40, 255, 40),
@@ -1025,17 +1026,36 @@ FIREWORK_COLORS = (
 )
 last_firework_end = -10.0
 
-def set_firework_ramp(fw_palette, ramp, color):
-    """Fill one color ramp, from nearly black to glowing hot."""
-    for level in range(1, FIREWORK_LEVELS + 1):
-        scale = math.pow(level / FIREWORK_LEVELS, GAMMA)
-        # The hottest shades glow towards white.
-        white = max(0, level - 12) / 6.0
-        r, g, b = [
-            int((c + (255 - c) * white) * scale * MAX_BRIGHTNESS)
-            for c in color
-        ]
-        fw_palette[ramp * 16 + level] = (r << 16) | (g << 8) | b
+class FireworkShades:
+    """Firework colors blended with the scene, so sparks fade into it."""
+
+    def __init__(self):
+        self.shades = [None] * (16 * (2 + 3 * FIREWORKS_AT_ONCE))
+        self.blended = {}
+
+    def set_ramp(self, ramp, color):
+        """Fill one color ramp, from nearly transparent to glowing hot."""
+        for level in range(1, FIREWORK_LEVELS + 1):
+            opacity = math.pow(level / FIREWORK_LEVELS, GAMMA)
+            # The hottest shades glow towards white.
+            white = max(0, level - 12) / 6.0
+            r, g, b = [
+                (c + (255 - c) * white) * opacity * MAX_BRIGHTNESS
+                for c in color
+            ]
+            self.shades[ramp * 16 + level] = (r, g, b, 1.0 - opacity)
+        self.blended.clear()
+
+    def blend(self, key):
+        """Return and cache the RGB565 color for scene color * 256 + shade."""
+        r, g, b, see_through = self.shades[key & 0xFF]
+        behind = palette[key >> 8]
+        r = int(r + (behind >> 16) * see_through)
+        g = int(g + ((behind >> 8) & 0xFF) * see_through)
+        b = int(b + (behind & 0xFF) * see_through)
+        color = ((r & 0xF8) << 8) | ((g & 0xFC) << 3) | (b >> 3)
+        self.blended[key] = color
+        return color
 
 def make_firework_sparks(style, first_ramp):
     """Return sparks as (vx, vy, lifetime, ramp, twinkles)."""
@@ -1085,7 +1105,7 @@ def make_firework_sparks(style, first_ramp):
 class Firework:
     """One rocket and its burst. Slots keep the colors of each one apart."""
 
-    def __init__(self, slot, start, fw_palette):
+    def __init__(self, slot, start, shades):
         self.slot = slot
         self.start = start
         self.style = random.choice(("peony", "double", "ring", "willow"))
@@ -1102,8 +1122,8 @@ class Firework:
         first = random.randint(0, len(FIREWORK_COLORS) - 1)
         step = random.randint(1, 3)
         for i in range(3):
-            set_firework_ramp(
-                fw_palette, first_ramp + i,
+            shades.set_ramp(
+                first_ramp + i,
                 FIREWORK_COLORS[(first + i * step) % len(FIREWORK_COLORS)],
             )
         self.sparks = make_firework_sparks(self.style, first_ramp)
@@ -1163,8 +1183,12 @@ class Firework:
                     alive.append(ember)
             self.embers = alive
 
-def animate_fireworks(layer, fw_palette):
+def animate_fireworks(layer, shades):
     levels = bytearray(32 * 32)  # Same pixel order as the layer
+    colors = array.array("H", [0] * (32 * 32))  # 0 is transparent
+    # The scene stands still during a show, so read it once.
+    scene = [bitmap[i % 32, i // 32] * 256 for i in range(32 * 32)]
+    blended = shades.blended
 
     def plot(x, y, ramp, level):
         x = int(x)
@@ -1196,7 +1220,7 @@ def animate_fireworks(layer, fw_palette):
             slot = 0
             while slot in used:
                 slot += 1
-            firework = Firework(slot, now, fw_palette)
+            firework = Firework(slot, now, shades)
             active.append(firework)
             launched += 1
             next_launch = now + random.uniform(
@@ -1220,7 +1244,14 @@ def animate_fireworks(layer, fw_palette):
         for firework in active:
             firework.draw(now, plot)
 
-        bitmaptools.arrayblit(layer, levels)
+        for index, value in enumerate(levels):
+            if value:
+                key = scene[index] + value
+                color = blended.get(key)
+                colors[index] = shades.blend(key) if color is None else color
+            elif colors[index]:
+                colors[index] = 0
+        bitmaptools.arrayblit(layer, colors)
         display.refresh()
         frames += 1
 
@@ -1241,18 +1272,20 @@ def launch_fireworks():
     layer_added = False
     try:
         gc.collect()
-        ramps = 2 + 3 * FIREWORKS_AT_ONCE
-        fw_palette = displayio.Palette(16 * ramps)
-        fw_palette.make_transparent(0)
-        set_firework_ramp(fw_palette, 0, (255, 130, 25))  # Embers
-        set_firework_ramp(fw_palette, 1, (255, 235, 200))  # White sparkle
-        layer = displayio.Bitmap(32, 32, 16 * ramps)
-        firework_grid = displayio.TileGrid(layer, pixel_shader=fw_palette)
+        shades = FireworkShades()
+        shades.set_ramp(0, (255, 130, 25))  # Embers
+        shades.set_ramp(1, (255, 235, 200))  # White sparkle
+        layer = displayio.Bitmap(32, 32, 65535)
+        converter = displayio.ColorConverter(
+            input_colorspace=displayio.Colorspace.RGB565
+        )
+        converter.make_transparent(0)
+        firework_grid = displayio.TileGrid(layer, pixel_shader=converter)
         display.auto_refresh = False
         set_palette_brightness(brightness, FIREWORK_MOON_LEVEL)
         group.append(firework_grid)
         layer_added = True
-        animate_fireworks(layer, fw_palette)
+        animate_fireworks(layer, shades)
     except Exception as e:
         print("Fireworks failed:", e)
         sys.print_exception(e)

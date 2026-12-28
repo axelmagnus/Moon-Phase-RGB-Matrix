@@ -46,7 +46,7 @@ The board restarts by itself when files change. If something doesn't work, open 
 ## Good to know
 
 - Only EU summer time is automatic. Elsewhere, change `UTC_STANDARD_OFFSET_HOURS` when the clocks change.
-- The first press of a brightness button can take about a second to show.
+- The first press of a brightness slider can take about a second to show.
 - A fireworks show lasts about 30 seconds. The clock, brightness buttons and dashboard changes wait until it ends, and extra presses are ignored.
 - To change the show, edit the `FIREWORK` settings in `code.py`, such as `FIREWORKS_PER_SHOW` and `FIREWORKS_AT_ONCE`.
 - Temperature, sunrise and sunset come from [Open-Meteo](https://open-meteo.com), which receives the coordinates in your settings. They update every 30 minutes and need no API key.
