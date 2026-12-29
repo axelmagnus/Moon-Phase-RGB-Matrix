@@ -889,8 +889,6 @@ def draw_digit(char, start_x, start_y, color_index=254, transparent=False):
                 else:
                     bitmap[rx, ry] = 0
 
-CRESCENT_WIDTH_SCALE = 1.16
-
 def feature_enabled(feed_name):
     return overlays_visible and (
         aio_feeds.get(feed_name) == "ON" or aio_feeds.get("showall") == "ON"
@@ -1167,21 +1165,17 @@ def reveal_overlays():
 
 @during("moon drawing")
 def render_scene(lx, ly, lz, t, days_until_full_moon):
-    if lz < 0:
-        horizontal_length = math.sqrt(lx * lx + ly * ly)
-        elongation = math.acos(max(-1.0, min(1.0, -lz)))
-        visual_elongation = min(math.pi / 2, elongation * CRESCENT_WIDTH_SCALE)
-        if horizontal_length > 1e-8:
-            scale = math.sin(visual_elongation) / horizontal_length
-            lx *= scale
-            ly *= scale
-        lz = -math.cos(visual_elongation)
-
     radius = 15.8
     radius_squared = radius * radius
     cx, cy = 16, 16
     sample_offsets = (0.125, 0.375, 0.625, 0.875)
     sample_count = len(sample_offsets) * len(sample_offsets)
+    # The palette applies gamma, so undo it here: a half-covered pixel should
+    # give half the light, or the edges get too dark and change the shape.
+    shades = [
+        int(round(MOON_MAX_INTENSITY * math.pow(i / sample_count, 1.0 / GAMMA)))
+        for i in range(sample_count + 1)
+    ]
 
     # Subpixel samples smooth both the circular limb and the light/dark boundary.
     for y in range(32):
@@ -1198,16 +1192,7 @@ def render_scene(lx, ly, lz, t, days_until_full_moon):
                         if dot > 0:
                             lit_samples += 1
 
-            if lit_samples:
-                moon_frame[y * 32 + x] = max(
-                    1,
-                    min(
-                        MOON_MAX_INTENSITY,
-                        lit_samples * MOON_MAX_INTENSITY // sample_count,
-                    ),
-                )
-            else:
-                moon_frame[y * 32 + x] = 0
+            moon_frame[y * 32 + x] = shades[lit_samples]
 
     for y in range(32):
         for x in range(32):

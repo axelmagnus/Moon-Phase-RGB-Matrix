@@ -26,6 +26,12 @@ A 32x32 LED moon that shows tonight's real moon phase, tilted the way it looks f
 
 The code draws everything rotated 90° counter-clockwise, so mount the panel to match. To change this, edit `rotate_coords_ccw()` and the places in `code.py` that repeat its mapping.
 
+## 3D model and lithophane
+
+The [`cad`](cad) folder is for the Fusion model and the lithophane STL, which will be added later.
+
+If I printed the lithophane again, I would make the dark parts about 1 mm thicker for more contrast.
+
 ## Setup
 
 1. Install [CircuitPython for the MatrixPortal S3](https://circuitpython.org/board/adafruit_matrixportal_s3/). This project runs on 11.0.1, and the libraries in `lib` are from the matching 11.x bundle.
